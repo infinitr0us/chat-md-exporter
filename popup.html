@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Chat Markdown Exporter</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <h1>Chat Markdown Exporter</h1>
+      <button id="export-button" type="button">Export Markdown</button>
+      <p id="status" role="status" aria-live="polite">Open a ChatGPT or Claude conversation, then export.</p>
+      <details id="warnings-panel" hidden>
+        <summary>Warnings <span id="warnings-count" aria-hidden="true"></span></summary>
+        <ul id="warnings"></ul>
+      </details>
+      <p class="footer"><a href="#" id="options-link">Options</a></p>
+    </main>
+    <script src="src/exporter-core.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

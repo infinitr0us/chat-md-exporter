@@ -1,0 +1,10 @@
+# Normalize line endings: store text as LF in the repo, check out as-is.
+* text=auto eol=lf
+
+# Captured test fixtures: preserve byte-for-byte, don't diff.
+tests/fixtures/** -text -diff
+
+# Explicit binary types
+*.png binary
+*.crx binary
+*.zip binary

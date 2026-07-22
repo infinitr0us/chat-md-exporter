@@ -1,0 +1,89 @@
+:root {
+  color-scheme: light dark;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  min-width: 300px;
+  background: Canvas;
+  color: CanvasText;
+}
+
+main {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+button {
+  min-height: 36px;
+  border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+  border-radius: 6px;
+  background: ButtonFace;
+  color: ButtonText;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: color-mix(in srgb, CanvasText 36%, transparent);
+}
+
+button:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+p {
+  margin: 0;
+  color: color-mix(in srgb, CanvasText 72%, transparent);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+details {
+  font-size: 12px;
+}
+
+summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+#warnings-count {
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+  font-weight: 400;
+}
+
+ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+li + li {
+  margin-top: 4px;
+}
+
+.footer {
+  margin-top: 4px;
+  font-size: 11px;
+  text-align: right;
+}
+
+.footer a {
+  color: color-mix(in srgb, CanvasText 70%, transparent);
+  text-decoration: none;
+}
+
+.footer a:hover {
+  color: CanvasText;
+  text-decoration: underline;
+}

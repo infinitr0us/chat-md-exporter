@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Chat Markdown Exporter — Options</title>
+    <link rel="stylesheet" href="popup.css">
+    <style>
+      body { min-width: 360px; }
+      label { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 1.4; }
+      label input[type="checkbox"] { margin-top: 2px; }
+      label .hint { display: block; color: color-mix(in srgb, CanvasText 62%, transparent); font-size: 11px; margin-top: 2px; }
+      input[type="text"] { width: 100%; padding: 6px 8px; border: 1px solid color-mix(in srgb, CanvasText 18%, transparent); border-radius: 4px; background: Field; color: FieldText; font: inherit; box-sizing: border-box; }
+      .row { display: grid; gap: 4px; }
+      .actions { display: flex; gap: 8px; align-items: center; }
+      #saved { color: color-mix(in srgb, CanvasText 60%, transparent); font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Export options</h1>
+
+      <label>
+        <input type="checkbox" id="opt-include-thinking">
+        <span>
+          Include thinking / reasoning / tool-call blocks
+          <span class="hint">Off by default — these are usually internal scratchpads.</span>
+        </span>
+      </label>
+
+      <div class="row">
+        <label for="opt-filename-template">Filename template</label>
+        <input type="text" id="opt-filename-template" placeholder="{site}-{title}-{timestamp}.md">
+        <span class="hint">Tokens: <code>{site}</code>, <code>{title}</code>, <code>{timestamp}</code>. <code>.md</code> is appended automatically if missing.</span>
+        <span class="hint" id="template-preview" aria-live="polite"></span>
+      </div>
+
+      <label>
+        <input type="checkbox" id="opt-save-as">
+        <span>
+          Always show the Save As dialog
+          <span class="hint">Uncheck to save straight to your Downloads folder.</span>
+        </span>
+      </label>
+
+      <div class="actions">
+        <button id="save" type="button">Save</button>
+        <button id="reset" type="button">Reset to defaults</button>
+        <span id="saved" role="status" aria-live="polite"></span>
+      </div>
+    </main>
+    <script src="src/options-defaults.js"></script>
+    <script src="src/exporter-core.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>

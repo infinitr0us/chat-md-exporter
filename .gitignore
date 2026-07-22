@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Captured reference pages (large third-party assets; not needed to build or test)
+_examples/
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+
+# Packaged extension artifacts
+*.zip
+*.crx
+dist/
+
+# Chrome extension signing key (never commit)
+*.pem

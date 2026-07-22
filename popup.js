@@ -1,0 +1,85 @@
+(function initPopup() {
+  const button = document.getElementById("export-button");
+  const status = document.getElementById("status");
+  const warningsPanel = document.getElementById("warnings-panel");
+  const warningsCount = document.getElementById("warnings-count");
+  const warningsList = document.getElementById("warnings");
+  const optionsLink = document.getElementById("options-link");
+  const core = window.ChatMarkdownExporter;
+
+  if (optionsLink) {
+    optionsLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      if (chrome.runtime.openOptionsPage) {
+        chrome.runtime.openOptionsPage();
+      }
+    });
+  }
+
+  const progressListener = (message) => {
+    if (!message || message.kind !== "export-progress" || !message.info) return;
+    const { snapshotCount, passes, phase } = message.info;
+    if (phase === "finalize") {
+      setStatus(`Finalizing — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
+    } else {
+      setStatus(`Scanning conversation — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"} (pass ${passes}).`);
+    }
+  };
+  chrome.runtime.onMessage.addListener(progressListener);
+
+  button.addEventListener("click", async () => {
+    setBusy(true);
+    setStatus("Preparing export...");
+    setWarnings([]);
+
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id || !tab.url) {
+        throw new Error("No active tab is available.");
+      }
+
+      const site = core.detectSite(tab.url);
+      if (!site) {
+        throw new Error("Unsupported page. Open a ChatGPT or Claude conversation first.");
+      }
+
+      setStatus(`Scanning ${site.label} conversation...`);
+
+      // The background worker runs the whole export so closing the popup
+      // (or the Save As dialog taking focus) cannot abort it mid-scan.
+      const response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id });
+      if (!response || !response.ok) {
+        throw new Error(response && response.error ? response.error : "Export failed.");
+      }
+
+      setWarnings(response.warnings || []);
+      const sizeKb = (response.byteLength / 1024).toFixed(1);
+      setStatus(`Exported ${response.messageCount} messages (${sizeKb} KB) from ${site.label}.`);
+    } catch (error) {
+      setStatus(error && error.message ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  function setBusy(isBusy) {
+    button.disabled = isBusy;
+    button.textContent = isBusy ? "Exporting..." : "Export Markdown";
+  }
+
+  function setStatus(message) {
+    status.textContent = message;
+  }
+
+  function setWarnings(warnings) {
+    warningsList.textContent = "";
+    warningsPanel.hidden = warnings.length === 0;
+    warningsPanel.open = warnings.length > 0;
+    warningsCount.textContent = warnings.length > 0 ? `(${warnings.length})` : "";
+    for (const warning of warnings) {
+      const item = document.createElement("li");
+      item.textContent = warning;
+      warningsList.appendChild(item);
+    }
+  }
+})();
