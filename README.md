@@ -1,5 +1,9 @@
 # Chat Markdown Exporter — v2
 
+[![CI](https://github.com/infinitr0us/chat-md-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/infinitr0us/chat-md-exporter/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?logo=googlechrome&logoColor=white)
+
 A self-contained Manifest V3 extension that exports the current ChatGPT or Claude conversation to a structured Markdown file.
 
 ![Chat Markdown Exporter popup](docs/popup-preview.svg)
@@ -86,6 +90,10 @@ The extension runs entirely in your browser. It reads only the conversation on t
 tab when you click **Export Markdown**, writes the result straight to a local download, and
 sends nothing to any server. It requests no host permissions — only `activeTab`, `scripting`,
 `downloads`, `storage`, and `offscreen`.
+
+## Contributing
+
+Bug reports and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and the one hard rule (never commit real conversation data).
 
 ## License
 
