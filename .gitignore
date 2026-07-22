@@ -4,6 +4,9 @@ node_modules/
 # Captured reference pages (large third-party assets; not needed to build or test)
 _examples/
 
+# Local update reports (internal changelogs; not published to the repo)
+updates/
+
 # Logs
 *.log
 

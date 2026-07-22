@@ -29,6 +29,16 @@ if (!manifest.background || !manifest.background.service_worker) {
   throw new Error("manifest.json must declare background.service_worker.");
 }
 
+// Chrome Web Store rejects a manifest description longer than 132 characters.
+if (typeof manifest.description !== "string" || manifest.description.length === 0) {
+  throw new Error("manifest.json must declare a non-empty description.");
+}
+if (manifest.description.length > 132) {
+  throw new Error(
+    `manifest.json description is ${manifest.description.length} characters; Chrome limits it to 132.`,
+  );
+}
+
 if (!manifest.options_ui || !manifest.options_ui.page) {
   throw new Error("manifest.json must declare options_ui.page.");
 }
@@ -51,6 +61,9 @@ const referencedFiles = [
   "src/content-script.js",
   "src/exporter-core.js",
   "src/options-defaults.js",
+  // Referenced by the "scan" npm script and the README; a missing or unparseable
+  // copy here usually means the file was left out of the release commit.
+  "scripts/scan-leaks.js",
 ];
 
 for (const file of referencedFiles) {

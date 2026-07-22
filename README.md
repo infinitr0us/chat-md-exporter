@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?logo=googlechrome&logoColor=white)
 
-A self-contained Manifest V3 extension that exports the current ChatGPT or Claude conversation to a structured Markdown file.
+A self-contained Manifest V3 extension that exports the current ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation to a structured Markdown file.
 
 ![Chat Markdown Exporter popup](docs/popup-preview.svg)
 
@@ -25,8 +25,8 @@ A self-contained Manifest V3 extension that exports the current ChatGPT or Claud
 | Visual code unwrap | Unbounded character-by-character Range measurement. | Capped at 4000 chars; probes at word boundaries + fixed intervals and binary-searches between probes — dramatically fewer `getClientRects()` calls. |
 | Code-fence indentation | `cleanMessageMarkdown` stripped leading whitespace inside code blocks. | Fenced code blocks are protected from the message-level whitespace cleanup. |
 | Filenames | `slugify` strips all non-ASCII → `chat--<timestamp>.md` for CJK titles. | `sanitizeFilenameSegment` keeps Unicode letters/digits; only strips OS-reserved chars. Filename template (`{site}-{title}-{timestamp}.md`) is user-configurable. |
-| Images & attachments | Dropped silently. | Rendered as `![alt](src)` (or `[image: alt]` when `src` is missing). |
-| Tests | Only synthetic fixtures, custom DOM harness. | Real jsdom for every test; integration test loads `tests/fixtures/chatgpt-sample.html`. |
+| Images & attachments | Dropped silently. | Rendered as `![alt](src)` (or `[image: alt]` when `src` is missing). Gemini generated-file cards keep their filename as a `[Generated file: name]` placeholder; only the download button is dropped. |
+| Tests | Only synthetic fixtures, custom DOM harness. | Real jsdom for every test; integration tests load the sanitized per-site samples in `tests/fixtures/`. |
 | Options | None. | `chrome.storage.sync`-backed options page (settings roam across signed-in Chrome profiles): include-thinking toggle, filename template with live preview, Save As toggle. |
 
 ## Install locally
@@ -37,7 +37,7 @@ A self-contained Manifest V3 extension that exports the current ChatGPT or Claud
 
 ## Use
 
-Open a single ChatGPT or Claude conversation in Chrome 116 or newer, click the extension icon, then click **Export Markdown**. The background service worker drives the whole export — injecting the extractor, scrolling the conversation, and starting the download — so closing the popup mid-scan cannot abort it. Progress is streamed to the popup while it is open. If the scroll pass cap is reached before the end of a very long conversation, the export is flagged with a truncation warning instead of silently dropping messages.
+Open a single ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation in Chrome 116 or newer, click the extension icon, then click **Export Markdown**. The background service worker drives the whole export — injecting the extractor, scrolling the conversation, and starting the download — so closing the popup mid-scan cannot abort it. Progress is streamed to the popup while it is open. If the scroll pass cap is reached before the end of a very long conversation, the export is flagged with a truncation warning instead of silently dropping messages.
 
 Configure defaults via the **Options** link in the popup (or `chrome://extensions` → Details → Extension options).
 
@@ -52,6 +52,8 @@ npm run check
 ```
 
 `npm run icons` regenerates the PNG icon set from `scripts/generate-icons.js`.
+`npm run scan -- <file>` checks a saved conversation capture for identity/token leaks
+before using it as a local test sample — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Files
 
@@ -64,7 +66,8 @@ chat-md-exporter-v2/
 ├── icons/icon-{16,32,48,128}.png
 ├── scripts/
 │   ├── check-extension.js
-│   └── generate-icons.js
+│   ├── generate-icons.js
+│   └── scan-leaks.js
 ├── src/
 │   ├── background.js
 │   ├── content-script.js
@@ -75,14 +78,18 @@ chat-md-exporter-v2/
     ├── background.test.js
     ├── exporter-core.test.js
     ├── options-defaults.test.js
-    └── fixtures/
-        └── chatgpt-sample.html   # synthetic ChatGPT DOM for the integration test
+    └── fixtures/                 # synthetic per-site DOMs for the integration tests
+        ├── chatgpt-sample.html
+        ├── deepseek-sample.html
+        ├── gemini-sample.html
+        └── kimi-sample.html
 ```
 
-The ChatGPT integration test runs against a small synthetic fixture (invented demo
-content in a realistic DOM). To exercise the extractor against a real Claude transcript
-locally, save one to `_examples/claude/claude-sample.html` — that directory is git-ignored
-and the corresponding test skips automatically when the file is absent.
+The integration tests run against small synthetic fixtures (invented demo content in
+realistic per-site DOMs) for ChatGPT, Kimi, DeepSeek, and Gemini. To exercise the
+extractor against a real Claude transcript locally, save one to
+`_examples/claude/claude-sample.html` — that directory is git-ignored and the
+corresponding test skips automatically when the file is absent.
 
 ## Privacy
 

@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head><title>Orbit Notes Design - Gemini</title></head>
+<body>
+<!-- Sanitized distillation of a gemini.google.com capture: keeps the semantic hooks
+     (.conversation-container id, user-query .query-text, model-response
+     message-content .markdown, data-math, <code-block> + .code-block-decoration,
+     <generated-file> card, code-execution output marker) with fictional content
+     and no account chrome. Inner content stays on single lines because the real
+     Angular-rendered DOM carries no pretty-print whitespace. -->
+<div data-test-id="chat-history-container">
+  <div class="conversation-container" id="turn-1">
+    <user-query>
+      <div class="query-text"><p class="query-text-line">Draft the orbit notes design and attach a file.</p></div>
+    </user-query>
+    <model-response>
+      <message-content>
+        <div class="markdown"><h2>Design</h2><p>The radius satisfies <span class="math-inline" data-math="r=\sqrt{x^2+y^2}">r = square root of x squared plus y squared</span> inline.</p><code-block><div class="code-block-decoration">Python Copy code Download code</div><code data-test-id="code-content">import math
+
+def orbit(r):
+    return 2 * math.pi * r</code></code-block><p>The file is attached below.</p><generated-file><div class="chip-lr clickable"><img class="file-icon-lr" src="icon.png" alt="CSV icon"><div data-test-id="file-name" class="file-name-lr" title="orbit-notes.csv">orbit-notes</div><div class="file-type-lr">CSV</div><button data-test-id="open-button" class="open-button"><span>Open</span></button></div></generated-file></div>
+      </message-content>
+    </model-response>
+  </div>
+  <div class="conversation-container" id="turn-2">
+    <user-query>
+      <div class="query-text"><p class="query-text-line">Now run the generator.</p></div>
+    </user-query>
+    <model-response>
+      <message-content>
+        <div class="markdown"><p>Execution finished.</p><code-block><div class="formatted-code-block-internal-container"><pre><code role="text" data-test-id="code-content" class="code-container formatted">
+```text?code_stdout&amp;code_event_index=1
+orbit-notes.csv created successfully
+</code></pre></div></code-block></div>
+      </message-content>
+    </model-response>
+  </div>
+</div>
+</body>
+</html>

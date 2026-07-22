@@ -40,7 +40,7 @@
 
       const site = core.detectSite(tab.url);
       if (!site) {
-        throw new Error("Unsupported page. Open a ChatGPT or Claude conversation first.");
+        throw new Error("Unsupported page. Open a ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation first.");
       }
 
       setStatus(`Scanning ${site.label} conversation...`);

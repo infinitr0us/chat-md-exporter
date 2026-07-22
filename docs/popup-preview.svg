@@ -1,16 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="360" height="156" viewBox="0 0 360 156"
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="172" viewBox="0 0 360 172"
      font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" role="img"
      aria-label="Chat Markdown Exporter popup: a title, an Export Markdown button, a status line, and an Options link.">
   <title>Chat Markdown Exporter popup</title>
   <!-- popup card -->
-  <rect x="0.5" y="0.5" width="359" height="155" rx="10" fill="#ffffff" stroke="#e3e3e3"/>
+  <rect x="0.5" y="0.5" width="359" height="171" rx="10" fill="#ffffff" stroke="#e3e3e3"/>
   <!-- h1 (16px / weight 650) -->
   <text x="16" y="31" font-size="16" font-weight="650" fill="#1e1e1e">Chat Markdown Exporter</text>
   <!-- Export Markdown button (36px tall, full width, 6px radius) -->
   <rect x="16" y="45" width="328" height="36" rx="6" fill="#f4f4f4" stroke="#d4d4d4"/>
   <text x="180" y="68" font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle">Export Markdown</text>
   <!-- status line (12px, ~72% ink) -->
-  <text x="16" y="104" font-size="12" fill="#474747">Open a ChatGPT or Claude conversation, then export.</text>
+  <text x="16" y="100" font-size="12" fill="#474747">Open a ChatGPT, Claude, Kimi, DeepSeek,</text>
+  <text x="16" y="116" font-size="12" fill="#474747">or Gemini conversation, then export.</text>
   <!-- Options link (11px, right aligned, ~70% ink, underlined) -->
-  <text x="344" y="134" font-size="11" fill="#4d4d4d" text-anchor="end" text-decoration="underline">Options</text>
+  <text x="344" y="150" font-size="11" fill="#4d4d4d" text-anchor="end" text-decoration="underline">Options</text>
 </svg>

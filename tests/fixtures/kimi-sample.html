@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<head><title>Orbit Notes Design Doc - Kimi</title></head>
+<body>
+<!-- Sanitized distillation of a kimi.com conversation capture: keeps the semantic
+     hooks the extractor selects on (.chat-content-item-*, data-archer-id,
+     .segment-content-box > .markdown-container > .markdown, .thinking-container,
+     .segment-code .sticky-release) with fictional content and no account chrome. -->
+<div class="chat-content-list">
+  <div class="chat-content-item chat-content-item-user" data-archer-id="u-1">
+    <div class="user-content">
+      <div class="paragraph">Draft a design doc for the orbit notes app.</div>
+    </div>
+  </div>
+  <div class="chat-content-item chat-content-item-assistant" data-archer-id="a-1">
+    <div class="segment segment-assistant">
+      <div class="segment-content" dir="auto">
+        <div class="segment-content-box">
+          <div class="container-block">
+            <div class="block-item">
+              <div class="toolcall-container thinking-container block-container">
+                <div class="toolcall-content">
+                  <div class="markdown-container toolcall-content-text">
+                    <div class="markdown">
+                      <div class="paragraph">The user wants a design doc; outline the sections first.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="markdown-container">
+            <div class="markdown">
+              <h2>Overview</h2>
+              <div class="paragraph">The orbit notes app stores timestamped observations.</div>
+              <div class="paragraph">Inline math like <span class="katex-wrapper"><span class="katex">r=sqrt(x^2+y^2)</span></span> flattens without a TeX source.</div>
+              <div class="segment-code">
+                <div class="sticky-release">
+                  <div class="segment-code-header">python 复制</div>
+                </div>
+                <div class="syntax-highlighter segment-code-content">
+                  <pre class="language-python"><code class="language-python">def orbit(r):
+    return 2 * pi * r</code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

@@ -6,10 +6,15 @@ const path = require("node:path");
 const exporter = require("../src/exporter-core.js");
 const { doc, el, text, p, mathTex, JSDOM } = require("./dom-helpers.js");
 
-test("detectSite supports ChatGPT, legacy ChatGPT, Claude, and rejects unsupported pages", () => {
+test("detectSite supports ChatGPT, legacy ChatGPT, Claude, Kimi, DeepSeek, Gemini, and rejects unsupported pages", () => {
   assert.equal(exporter.detectSite("https://chatgpt.com/c/abc").id, "chatgpt");
   assert.equal(exporter.detectSite("https://chat.openai.com/c/abc").id, "chatgpt");
   assert.equal(exporter.detectSite("https://claude.ai/chat/abc").id, "claude");
+  assert.equal(exporter.detectSite("https://www.kimi.com/chat/abc").id, "kimi");
+  assert.equal(exporter.detectSite("https://kimi.com/chat/abc").id, "kimi");
+  assert.equal(exporter.detectSite("https://chat.deepseek.com/a/chat/s/abc").id, "deepseek");
+  assert.equal(exporter.detectSite("https://gemini.google.com/app/97ee0634676d517e").id, "gemini");
+  assert.equal(exporter.detectSite("https://gemini.google.com/u/1/app/97ee0634676d517e").id, "gemini");
   assert.equal(exporter.detectSite("https://example.com/c/abc"), null);
 });
 
@@ -1004,6 +1009,862 @@ test("title cleanup also strips ' - Claude AI' suffix variants", () => {
   assert.equal(conversation.title, "Some topic");
 });
 
+// -------- Kimi / DeepSeek / Gemini --------
+
+test("extracts a Kimi conversation with paragraphs, fenced code, and thinking stripped by default", () => {
+  const fixture = doc("https://www.kimi.com/chat/abc", "Orbit Notes Design Doc - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-user", "data-archer-id": "k-1" }, [
+        el("div", { class: "user-content" }, [
+          el("div", { class: "paragraph" }, [text("Draft a design doc.")]),
+        ]),
+      ]),
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-2" }, [
+        el("div", { class: "segment segment-assistant" }, [
+          el("div", { class: "segment-content-box" }, [
+            el("div", { class: "toolcall-container thinking-container" }, [
+              el("div", { class: "toolcall-content" }, [
+                el("div", { class: "markdown-container toolcall-content-text" }, [
+                  el("div", { class: "markdown" }, [
+                    el("div", { class: "paragraph" }, [text("Secret reasoning")]),
+                  ]),
+                ]),
+              ]),
+            ]),
+            el("div", { class: "markdown-container" }, [
+              el("div", { class: "markdown" }, [
+                el("h2", {}, [text("Overview")]),
+                el("div", { class: "paragraph" }, [text("First paragraph.")]),
+                el("div", { class: "paragraph" }, [text("Second paragraph.")]),
+                el("div", { class: "segment-code" }, [
+                  el("div", { class: "sticky-release" }, [
+                    el("div", { class: "segment-code-header" }, [text("python 复制")]),
+                  ]),
+                  el("div", { class: "syntax-highlighter segment-code-content" }, [
+                    el("pre", { class: "language-python" }, [
+                      el("code", { class: "language-python" }, [text("print('hi')\nprint('bye')")]),
+                    ]),
+                  ]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const markdown = exporter.serializeMarkdown(conversation, {
+    exportedAt: "2026-04-30T12:00:00.000Z",
+  });
+
+  assert.equal(conversation.site.id, "kimi");
+  assert.equal(conversation.title, "Orbit Notes Design Doc");
+  assert.deepEqual(
+    conversation.messages.map((message) => message.role),
+    ["User", "Assistant"],
+  );
+  assert.match(markdown, /#### Overview/);
+  // div.paragraph elements must render as separate blocks, not one merged line.
+  assert.match(markdown, /First paragraph\.\n\nSecond paragraph\./);
+  assert.match(markdown, /```python\nprint\('hi'\)\nprint\('bye'\)\n```/);
+  assert.doesNotMatch(markdown, /Secret reasoning/);
+  assert.doesNotMatch(markdown, /复制/);
+});
+
+test("Kimi includeThinking keeps the thinking block markdown", () => {
+  const fixture = doc("https://www.kimi.com/chat/think", "Thinking - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-1" }, [
+        el("div", { class: "segment-content-box" }, [
+          el("div", { class: "toolcall-container thinking-container" }, [
+            el("div", { class: "toolcall-content" }, [
+              el("div", { class: "markdown-container toolcall-content-text" }, [
+                el("div", { class: "markdown" }, [
+                  el("div", { class: "paragraph" }, [text("Secret reasoning")]),
+                ]),
+              ]),
+            ]),
+          ]),
+          el("div", { class: "markdown-container" }, [
+            el("div", { class: "markdown" }, [
+              el("div", { class: "paragraph" }, [text("The answer.")]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    includeThinking: true,
+  });
+
+  assert.match(conversation.messages[0].markdown, /Secret reasoning/);
+  assert.match(conversation.messages[0].markdown, /The answer\./);
+});
+
+test("Kimi math without an embedded TeX source falls back to flattened text with a warning", () => {
+  const fixture = doc("https://www.kimi.com/chat/math", "Math - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-1" }, [
+        el("div", { class: "segment-content-box" }, [
+          el("div", { class: "markdown-container" }, [
+            el("div", { class: "markdown" }, [
+              el("div", { class: "paragraph" }, [
+                text("Inline: "),
+                el("span", { class: "katex-wrapper" }, [
+                  el("span", { class: "katex" }, [text("x+1=3")]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+
+  assert.match(conversation.messages[0].markdown, /x\+1=3/);
+  assert.ok(conversation.warnings.some((warning) => warning.includes("without an embedded TeX source")));
+});
+
+test("listConversationTurns uses data-archer-id signatures for Kimi messages", () => {
+  const fixture = doc("https://www.kimi.com/chat/turns", "Turns - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-user", "data-archer-id": "k-1" }, [
+        el("div", { class: "user-content" }, [text("first")]),
+      ]),
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-2" }, [
+        el("div", { class: "segment-content-box" }, [text("second")]),
+      ]),
+    ]),
+  ]);
+
+  const turns = exporter.listConversationTurns(fixture);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].role, "user");
+  assert.equal(turns[1].role, "assistant");
+  assert.match(turns[0].signature, /kimi:id:k-1/);
+  assert.match(turns[1].signature, /kimi:id:k-2/);
+});
+
+test("extracts a DeepSeek conversation with thinking stripped by default", () => {
+  const fixture = doc("https://chat.deepseek.com/a/chat/s/abc", "Orbit Notes技术设计文档生成 - DeepSeek", [
+    el("div", { class: "ds-virtual-list-items" }, [
+      el("div", { "data-virtual-list-item-key": "0" }, [
+        el("div", { class: "ds-message d29f3d7d" }, [
+          el("div", { class: "fbb737a4" }, [text("Write a haiku about code.")]),
+        ]),
+      ]),
+      el("div", { "data-virtual-list-item-key": "1" }, [
+        el("div", { class: "ds-message" }, [
+          el("div", { class: "ds-think-content" }, [
+            el("div", { class: "ds-markdown" }, [p([text("Thinking about haikus")])]),
+          ]),
+          el("div", { class: "ds-markdown ds-assistant-message-main-content" }, [
+            p([text("Code flows like water.")]),
+            el("div", { class: "ds-scroll-area" }, [
+              el("table", {}, [
+                el("tr", {}, [el("th", {}, [text("Line")]), el("th", {}, [text("Syllables")])]),
+                el("tr", {}, [el("td", {}, [text("one")]), el("td", {}, [text("5")])]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const markdown = exporter.serializeMarkdown(conversation, {
+    exportedAt: "2026-04-30T12:00:00.000Z",
+  });
+
+  assert.equal(conversation.site.id, "deepseek");
+  assert.equal(conversation.title, "Orbit Notes技术设计文档生成");
+  assert.deepEqual(
+    conversation.messages.map((message) => message.role),
+    ["User", "Assistant"],
+  );
+  assert.match(markdown, /Write a haiku about code\./);
+  assert.match(markdown, /Code flows like water\./);
+  assert.match(markdown, /\| Line \| Syllables \|/);
+  assert.doesNotMatch(markdown, /Thinking about haikus/);
+});
+
+test("DeepSeek includeThinking keeps the reasoning markdown and turn signatures use virtual-list keys", () => {
+  const fixture = doc("https://chat.deepseek.com/a/chat/s/think", "Thinking - DeepSeek", [
+    el("div", { class: "ds-virtual-list-items" }, [
+      el("div", { "data-virtual-list-item-key": "3" }, [
+        el("div", { class: "ds-message" }, [
+          el("div", { class: "ds-think-content" }, [
+            el("div", { class: "ds-markdown" }, [p([text("Reasoning here")])]),
+          ]),
+          el("div", { class: "ds-markdown ds-assistant-message-main-content" }, [
+            p([text("The answer.")]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const turns = exporter.listConversationTurns(fixture);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].role, "assistant");
+  assert.match(turns[0].signature, /deepseek:key:3/);
+
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    includeThinking: true,
+  });
+  assert.match(conversation.messages[0].markdown, /Reasoning here/);
+  assert.match(conversation.messages[0].markdown, /The answer\./);
+});
+
+test("extracts a Gemini conversation with data-math and code-block handling", () => {
+  const fixture = doc("https://gemini.google.com/app/97ee0634676d517e", "Generating Fictional Technical Document - Google Gemini", [
+    el("div", { "data-test-id": "chat-history-container" }, [
+      el("div", { class: "conversation-container", id: "turn1" }, [
+        el("user-query", {}, [
+          el("div", { class: "query-text" }, [
+            p([text("Line one")]),
+            p([text("Line two")]),
+          ]),
+        ]),
+        el("model-response", {}, [
+          el("message-content", {}, [
+            el("div", { class: "markdown" }, [
+              el("h2", {}, [text("Result")]),
+              p([
+                text("Inline: "),
+                el("span", { class: "math-inline", "data-math": "x_k=[p_x,p_y]" }, [text("rendered")]),
+                text("."),
+              ]),
+              el("code-block", {}, [
+                el("div", { class: "code-block-decoration" }, [text("JavaScript Copy code Download code")]),
+                el("code", { "data-test-id": "code-content" }, [text("const a = 1;\nconsole.log(a);")]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const markdown = exporter.serializeMarkdown(conversation, {
+    exportedAt: "2026-04-30T12:00:00.000Z",
+  });
+
+  assert.equal(conversation.site.id, "gemini");
+  assert.equal(conversation.title, "Generating Fictional Technical Document");
+  assert.deepEqual(
+    conversation.messages.map((message) => message.role),
+    ["User", "Assistant"],
+  );
+  assert.match(markdown, /Line one\n\nLine two/);
+  assert.match(markdown, /#### Result/);
+  assert.match(markdown, /\$x_k=\[p_x,p_y\]\$/);
+  assert.match(markdown, /```javascript\nconst a = 1;\nconsole\.log\(a\);\n```/);
+  assert.doesNotMatch(markdown, /Copy code/);
+});
+
+test("Gemini turn pairs carry stable id signatures and split correctly from snapshots", () => {
+  const fixture = doc("https://gemini.google.com/app/97ee0634676d517e", "Snap - Google Gemini", [
+    el("div", { "data-test-id": "chat-history-container" }, [
+      el("div", { class: "conversation-container", id: "turn1" }, [
+        el("user-query", {}, [
+          el("div", { class: "query-text" }, [p([text("Question from snapshot")])]),
+        ]),
+        el("model-response", {}, [
+          el("message-content", {}, [
+            el("div", { class: "markdown" }, [p([text("Answer from snapshot")])]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const turns = exporter.listConversationTurns(fixture);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].role, "turn-pair");
+  assert.match(turns[0].signature, /pair:id:turn1/);
+
+  // The content script always exports via scroll snapshots; cloned turn-pair nodes
+  // must split back into user/assistant messages exactly like the live path.
+  const snapshots = turns.map((turn) => ({ role: turn.role, clone: turn.node.cloneNode(true) }));
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    snapshots,
+  });
+
+  assert.deepEqual(
+    conversation.messages.map((message) => message.role),
+    ["User", "Assistant"],
+  );
+  assert.deepEqual(
+    conversation.messages.map((message) => message.markdown),
+    ["Question from snapshot", "Answer from snapshot"],
+  );
+});
+
+test("Kimi reasoning-only assistant turn exports no thinking when includeThinking is off", () => {
+  const makeFixture = () => doc("https://www.kimi.com/chat/reasoning-only", "Reasoning - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-user", "data-archer-id": "k-1" }, [
+        el("div", { class: "user-content" }, [el("div", { class: "paragraph" }, [text("Solve the puzzle.")])]),
+      ]),
+      // Streaming state: only the thinking block exists, no answer markdown yet.
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-2" }, [
+        el("div", { class: "segment segment-assistant" }, [
+          el("div", { class: "segment-content-box" }, [
+            el("div", { class: "container-block" }, [
+              el("div", { class: "block-item" }, [
+                el("div", { class: "toolcall-container thinking-container block-container" }, [
+                  el("div", { class: "toolcall-content" }, [
+                    el("div", { class: "markdown-container toolcall-content-text" }, [
+                      el("div", { class: "markdown" }, [
+                        el("div", { class: "paragraph" }, [text("Secret streaming reasoning")]),
+                      ]),
+                    ]),
+                  ]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  // The whole-box fallback must not leak chain-of-thought when thinking is off.
+  const offConversation = exporter.extractConversation(makeFixture(), { url: "https://www.kimi.com/chat/reasoning-only" });
+  const offMarkdown = exporter.serializeMarkdown(offConversation, { exportedAt: "2026-04-30T12:00:00.000Z" });
+  assert.doesNotMatch(offMarkdown, /Secret streaming reasoning/);
+  assert.deepEqual(offConversation.messages.map((m) => m.role), ["User"]);
+
+  // The same node still exports its reasoning when the option is on.
+  const onConversation = exporter.extractConversation(makeFixture(), {
+    url: "https://www.kimi.com/chat/reasoning-only",
+    includeThinking: true,
+  });
+  assert.deepEqual(onConversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(onConversation.messages[1].markdown, /Secret streaming reasoning/);
+});
+
+test("DeepSeek reasoning-only turn is classified assistant and hides thinking by default", () => {
+  const makeFixture = () => doc("https://chat.deepseek.com/a/chat/s/reasoning", "Reasoning - DeepSeek", [
+    el("div", { class: "ds-virtual-list-items" }, [
+      el("div", { "data-virtual-list-item-key": "0" }, [
+        el("div", { class: "ds-message" }, [
+          el("div", { class: "fbb737a4" }, [text("Prove the lemma.")]),
+        ]),
+      ]),
+      // Streaming state: no .ds-assistant-message-main-content yet, only reasoning.
+      el("div", { "data-virtual-list-item-key": "1" }, [
+        el("div", { class: "ds-message" }, [
+          el("div", { class: "ds-think-content" }, [
+            el("div", { class: "ds-markdown" }, [p([text("Secret streaming reasoning")])]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  // .ds-think-content only ever appears on assistant turns — without an answer
+  // marker the node must still not surface as a User message.
+  const turns = exporter.listConversationTurns(makeFixture());
+  assert.deepEqual(turns.map((t) => t.role), ["user", "assistant"]);
+  assert.match(turns[1].signature, /deepseek:key:1/);
+
+  const offConversation = exporter.extractConversation(makeFixture(), { url: "https://chat.deepseek.com/a/chat/s/reasoning" });
+  const offMarkdown = exporter.serializeMarkdown(offConversation, { exportedAt: "2026-04-30T12:00:00.000Z" });
+  assert.deepEqual(offConversation.messages.map((m) => m.role), ["User"]);
+  assert.doesNotMatch(offMarkdown, /Secret streaming reasoning/);
+
+  const onConversation = exporter.extractConversation(makeFixture(), {
+    url: "https://chat.deepseek.com/a/chat/s/reasoning",
+    includeThinking: true,
+  });
+  assert.deepEqual(onConversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(onConversation.messages[1].markdown, /Secret streaming reasoning/);
+});
+
+test("snapshot fingerprint detects late data-math hydration without text changes", async () => {
+  const fixture = doc("https://gemini.google.com/app/math-hydration", "Math - Google Gemini", [
+    el("div", { "data-test-id": "chat-history-container" }, [
+      el("div", { class: "conversation-container", id: "turn1" }, [
+        el("user-query", {}, [el("div", { class: "query-text" }, [p([text("What is x?")])])]),
+        el("model-response", {}, [
+          el("message-content", {}, [
+            el("div", { class: "markdown" }, [
+              p([text("It is "), el("span", { class: "math-inline" }, [text("x+1")]), text(".")]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const mathSpan = fixture.querySelector(".math-inline");
+  let scrollCalls = 0;
+  Object.defineProperty(fixture, "scrollingElement", {
+    configurable: true,
+    value: {
+      get scrollHeight() { return 400; },
+      get scrollTop() { return 0; },
+      set scrollTop(_value) {},
+    },
+  });
+  const fakeWindow = {
+    innerHeight: 800,
+    scrollTo() {
+      scrollCalls += 1;
+      // Gemini hydrates data-math after first paint: the attribute appears between
+      // capture passes while the rendered text stays identical. A text-only
+      // fingerprint would keep the stale clone and lose the TeX source.
+      if (scrollCalls === 2) {
+        mathSpan.setAttribute("data-math", "x+1");
+      }
+    },
+  };
+
+  const collected = await exporter.collectVirtualizedConversation({
+    document: fixture,
+    window: fakeWindow,
+    delayMs: 0,
+    maxPasses: 10,
+    stableSteps: 2,
+  });
+
+  assert.equal(collected.snapshots.length, 1);
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    snapshots: collected.snapshots,
+  });
+  assert.deepEqual(conversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(conversation.messages[1].markdown, /\$x\+1\$/);
+  assert.ok(
+    !conversation.warnings.some((w) => w.includes("without an embedded TeX source")),
+    "hydrated math should not warn about a missing TeX source",
+  );
+});
+
+test("Gemini generated-file cards export a filename placeholder without the download button", () => {
+  const fixture = doc("https://gemini.google.com/app/files", "Files - Google Gemini", [
+    el("div", { "data-test-id": "chat-history-container" }, [
+      el("div", { class: "conversation-container", id: "turn1" }, [
+        el("user-query", {}, [el("div", { class: "query-text" }, [p([text("Make a report.")])])]),
+        el("model-response", {}, [
+          el("message-content", {}, [
+            el("div", { class: "markdown" }, [
+              p([text("I created the report.")]),
+              el("generated-file", {}, [
+                el("div", { class: "chip-lr clickable" }, [
+                  el("img", { class: "file-icon-lr", src: "icon.png", alt: "CSV icon" }),
+                  el("div", { "data-test-id": "file-name", class: "file-name-lr", title: "report.csv" }, [text("report")]),
+                  el("div", { class: "file-type-lr" }, [text("CSV")]),
+                  el("button", { "data-test-id": "open-button", class: "open-button" }, [text("Open")]),
+                ]),
+              ]),
+              // Fallback shape: no title attribute — name text plus bare file type.
+              el("generated-file", {}, [
+                el("div", { class: "chip-lr clickable" }, [
+                  el("div", { "data-test-id": "file-name", class: "file-name-lr" }, [text("chart")]),
+                  el("div", { class: "file-type-lr" }, [text("PNG")]),
+                  el("button", { "data-test-id": "open-button", class: "open-button" }, [text("Download")]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const markdown = conversation.messages.map((m) => m.markdown).join("\n");
+  assert.match(markdown, /\[Generated file: report\.csv\]/);
+  assert.match(markdown, /\[Generated file: chart\.png\]/);
+  assert.doesNotMatch(markdown, /Open|Download/);
+  assert.doesNotMatch(markdown, /CSV icon/);
+});
+
+test("Gemini code-execution output drops the internal code_stdout marker line", () => {
+  const fixture = doc("https://gemini.google.com/app/exec", "Exec - Google Gemini", [
+    el("div", { "data-test-id": "chat-history-container" }, [
+      el("div", { class: "conversation-container", id: "turn1" }, [
+        el("user-query", {}, [el("div", { class: "query-text" }, [p([text("Run it.")])])]),
+        el("model-response", {}, [
+          el("message-content", {}, [
+            el("div", { class: "markdown" }, [
+              el("code-block", {}, [
+                el("div", { class: "formatted-code-block-internal-container" }, [
+                  el("pre", {}, [
+                    el("code", { "data-test-id": "code-content" }, [
+                      text("\n```text?code_stdout&code_event_index=1\norbit-notes.md created successfully\n"),
+                    ]),
+                  ]),
+                ]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const markdown = conversation.messages.map((m) => m.markdown).join("\n");
+  assert.match(markdown, /```text\norbit-notes\.md created successfully\n```/);
+  assert.doesNotMatch(markdown, /code_stdout/);
+  assert.doesNotMatch(markdown, /code_event_index/);
+});
+
+test("source-less math warnings are aggregated into one counted notice", () => {
+  const fixture = doc("https://www.kimi.com/chat/math-many", "Math - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-1" }, [
+        el("div", { class: "segment-content-box" }, [
+          el("div", { class: "markdown-container" }, [
+            el("div", { class: "markdown" }, [
+              el("div", { class: "paragraph" }, [
+                text("Equations: "),
+                el("span", { class: "katex" }, [text("a=1")]),
+                text(", "),
+                el("span", { class: "katex" }, [text("b=2")]),
+                text(", "),
+                el("span", { class: "katex" }, [text("c=3")]),
+                text(", "),
+                el("span", { class: "katex" }, [text("d=4")]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const mathWarnings = conversation.warnings.filter((w) => w.includes("without an embedded TeX source"));
+  assert.equal(mathWarnings.length, 1, "duplicate math notices should collapse into one");
+  assert.match(mathWarnings[0], /4 math expressions were rendered without an embedded TeX source/);
+  assert.match(mathWarnings[0], /"a=1"/);
+  assert.match(conversation.messages[0].markdown, /a=1/);
+});
+
+test("title cleanup strips plain ' - Gemini' as well as ' - Google Gemini'", () => {
+  for (const title of ["Design Notes - Gemini", "Design Notes - Google Gemini"]) {
+    const fixture = doc("https://gemini.google.com/app/title", title, [
+      el("div", { "data-test-id": "chat-history-container" }, [
+        el("div", { class: "conversation-container", id: "turn1" }, [
+          el("user-query", {}, [el("div", { class: "query-text" }, [p([text("Hi")])])]),
+        ]),
+      ]),
+    ]);
+    const conversation = exporter.extractConversation(fixture, { url: fixture.location.href });
+    assert.equal(conversation.title, "Design Notes");
+  }
+});
+
+test("Kimi cloned snapshots refine identically to the live DOM path", () => {
+  const fixture = doc("https://www.kimi.com/chat/parity", "Parity - Kimi", [
+    el("div", { class: "chat-content-list" }, [
+      el("div", { class: "chat-content-item chat-content-item-user", "data-archer-id": "k-1" }, [
+        el("div", { class: "user-content" }, [el("div", { class: "paragraph" }, [text("Parity question")])]),
+      ]),
+      el("div", { class: "chat-content-item chat-content-item-assistant", "data-archer-id": "k-2" }, [
+        el("div", { class: "segment-content-box" }, [
+          el("div", { class: "toolcall-container thinking-container" }, [
+            el("div", { class: "toolcall-content" }, [
+              el("div", { class: "markdown-container toolcall-content-text" }, [
+                el("div", { class: "markdown" }, [el("div", { class: "paragraph" }, [text("Hidden reasoning")])]),
+              ]),
+            ]),
+          ]),
+          el("div", { class: "markdown-container" }, [
+            el("div", { class: "markdown" }, [el("div", { class: "paragraph" }, [text("Parity answer")])]),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const live = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const snapshots = exporter.listConversationTurns(fixture).map((turn) => ({
+    role: turn.role,
+    clone: turn.node.cloneNode(true),
+  }));
+  const fromSnapshots = exporter.extractConversation(fixture, { url: fixture.location.href, snapshots });
+
+  assert.deepEqual(fromSnapshots.messages, live.messages);
+});
+
+test("DeepSeek cloned snapshots refine identically to the live DOM path", () => {
+  const fixture = doc("https://chat.deepseek.com/a/chat/s/parity", "Parity - DeepSeek", [
+    el("div", { class: "ds-virtual-list-items" }, [
+      el("div", { "data-virtual-list-item-key": "0" }, [
+        el("div", { class: "ds-message" }, [el("div", { class: "fbb737a4" }, [text("Parity question")])]),
+      ]),
+      el("div", { "data-virtual-list-item-key": "1" }, [
+        el("div", { class: "ds-message" }, [
+          el("div", { class: "ds-think-content" }, [
+            el("div", { class: "ds-markdown" }, [p([text("Hidden reasoning")])]),
+          ]),
+          el("div", { class: "ds-markdown ds-assistant-message-main-content" }, [p([text("Parity answer")])]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const live = exporter.extractConversation(fixture, { url: fixture.location.href });
+  const snapshots = exporter.listConversationTurns(fixture).map((turn) => ({
+    role: turn.role,
+    clone: turn.node.cloneNode(true),
+  }));
+  const fromSnapshots = exporter.extractConversation(fixture, { url: fixture.location.href, snapshots });
+
+  assert.deepEqual(fromSnapshots.messages, live.messages);
+});
+
+test("collectVirtualizedConversation accumulates Kimi turns across virtualized remounts", async () => {
+  const turnsData = [
+    { id: "k-1", role: "user", text: "First question" },
+    { id: "k-2", role: "assistant", text: "First answer", thinking: "Reasoning one" },
+    { id: "k-3", role: "user", text: "Second question" },
+    { id: "k-4", role: "assistant", code: "print('hi')\nprint('bye')" },
+    { id: "k-5", role: "user", text: "Third question" },
+  ];
+
+  const fixture = doc("https://www.kimi.com/chat/virtual", "Virtual - Kimi", [
+    el("div", { class: "chat-content-list" }, []),
+  ]);
+  const list = fixture.querySelector(".chat-content-list");
+
+  function mountedRange(scrollTop) {
+    const start = Math.max(0, Math.floor(scrollTop / 200) - 1);
+    const end = Math.min(turnsData.length, Math.ceil((scrollTop + 400) / 200) + 1);
+    return turnsData.slice(start, end);
+  }
+
+  function remount(scrollTop) {
+    while (list.firstChild) {
+      list.removeChild(list.firstChild);
+    }
+    for (const t of mountedRange(scrollTop)) {
+      const item = fixture.createElement("div");
+      item.className = `chat-content-item chat-content-item-${t.role}`;
+      item.setAttribute("data-archer-id", t.id);
+      if (t.role === "user") {
+        const content = fixture.createElement("div");
+        content.className = "user-content";
+        content.textContent = t.text;
+        item.appendChild(content);
+      } else {
+        const box = fixture.createElement("div");
+        box.className = "segment-content-box";
+        if (t.thinking) {
+          const think = fixture.createElement("div");
+          think.className = "toolcall-container thinking-container";
+          const content = fixture.createElement("div");
+          content.className = "toolcall-content";
+          const container = fixture.createElement("div");
+          container.className = "markdown-container toolcall-content-text";
+          const markdown = fixture.createElement("div");
+          markdown.className = "markdown";
+          markdown.textContent = t.thinking;
+          container.appendChild(markdown);
+          content.appendChild(container);
+          think.appendChild(content);
+          box.appendChild(think);
+        }
+        const container = fixture.createElement("div");
+        container.className = "markdown-container";
+        const markdown = fixture.createElement("div");
+        markdown.className = "markdown";
+        if (t.code) {
+          const pre = fixture.createElement("pre");
+          const code = fixture.createElement("code");
+          code.textContent = t.code;
+          pre.appendChild(code);
+          markdown.appendChild(pre);
+        } else {
+          markdown.textContent = t.text;
+        }
+        container.appendChild(markdown);
+        box.appendChild(container);
+        item.appendChild(box);
+      }
+      list.appendChild(item);
+    }
+  }
+
+  let scrollTop = 0;
+  const totalHeight = turnsData.length * 200;
+  remount(scrollTop);
+  Object.defineProperty(fixture, "scrollingElement", {
+    configurable: true,
+    value: {
+      get scrollHeight() { return totalHeight; },
+      get scrollTop() { return scrollTop; },
+      set scrollTop(value) {
+        scrollTop = Math.max(0, Math.min(value, totalHeight));
+        remount(scrollTop);
+      },
+    },
+  });
+  const fakeWindow = {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      scrollTop = Math.max(0, Math.min(top, totalHeight));
+      remount(scrollTop);
+    },
+  };
+
+  const collected = await exporter.collectVirtualizedConversation({
+    document: fixture,
+    window: fakeWindow,
+    delayMs: 0,
+    maxPasses: 40,
+    stableSteps: 2,
+  });
+
+  assert.equal(collected.snapshots.length, 5, "every virtualized Kimi turn should be snapshotted");
+  assert.deepEqual(
+    collected.snapshots.map((s) => s.signature),
+    ["kimi:id:k-1", "kimi:id:k-2", "kimi:id:k-3", "kimi:id:k-4", "kimi:id:k-5"],
+  );
+  assert.deepEqual(
+    collected.snapshots.map((s) => s.role),
+    ["user", "assistant", "user", "assistant", "user"],
+  );
+
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    snapshots: collected.snapshots,
+    captureStats: collected.stats,
+  });
+  assert.deepEqual(
+    conversation.messages.map((m) => m.role),
+    ["User", "Assistant", "User", "Assistant", "User"],
+  );
+  const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-04-30T12:00:00.000Z" });
+  assert.match(markdown, /First answer/);
+  assert.doesNotMatch(markdown, /Reasoning one/);
+  assert.match(markdown, /```\nprint\('hi'\)\nprint\('bye'\)\n```/);
+});
+
+test("collectVirtualizedConversation accumulates DeepSeek turns keyed by virtual-list position", async () => {
+  const rows = [
+    { key: "0", kind: "user", text: "First question" },
+    { key: "1", kind: "assistant", text: "First answer", thinking: "Reasoning one" },
+    { key: "2", kind: "user", text: "Second question" },
+    // Streaming tail: reasoning only, no answer marker yet.
+    { key: "3", kind: "reasoning-only", thinking: "Reasoning still streaming" },
+  ];
+
+  const fixture = doc("https://chat.deepseek.com/a/chat/s/virtual", "Virtual - DeepSeek", [
+    el("div", { class: "ds-virtual-list-items" }, []),
+  ]);
+  const list = fixture.querySelector(".ds-virtual-list-items");
+
+  function mountedRange(scrollTop) {
+    const start = Math.max(0, Math.floor(scrollTop / 200) - 1);
+    const end = Math.min(rows.length, Math.ceil((scrollTop + 400) / 200) + 1);
+    return rows.slice(start, end);
+  }
+
+  function remount(scrollTop) {
+    while (list.firstChild) {
+      list.removeChild(list.firstChild);
+    }
+    for (const row of mountedRange(scrollTop)) {
+      const holder = fixture.createElement("div");
+      holder.setAttribute("data-virtual-list-item-key", row.key);
+      const message = fixture.createElement("div");
+      message.className = "ds-message";
+      if (row.kind === "user") {
+        message.textContent = row.text;
+      } else {
+        const think = fixture.createElement("div");
+        think.className = "ds-think-content";
+        const thinkMarkdown = fixture.createElement("div");
+        thinkMarkdown.className = "ds-markdown";
+        thinkMarkdown.textContent = row.thinking;
+        think.appendChild(thinkMarkdown);
+        message.appendChild(think);
+        if (row.kind === "assistant") {
+          const answer = fixture.createElement("div");
+          answer.className = "ds-markdown ds-assistant-message-main-content";
+          answer.textContent = row.text;
+          message.appendChild(answer);
+        }
+      }
+      holder.appendChild(message);
+      list.appendChild(holder);
+    }
+  }
+
+  let scrollTop = 0;
+  const totalHeight = rows.length * 200;
+  remount(scrollTop);
+  Object.defineProperty(fixture, "scrollingElement", {
+    configurable: true,
+    value: {
+      get scrollHeight() { return totalHeight; },
+      get scrollTop() { return scrollTop; },
+      set scrollTop(value) {
+        scrollTop = Math.max(0, Math.min(value, totalHeight));
+        remount(scrollTop);
+      },
+    },
+  });
+  const fakeWindow = {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      scrollTop = Math.max(0, Math.min(top, totalHeight));
+      remount(scrollTop);
+    },
+  };
+
+  const collected = await exporter.collectVirtualizedConversation({
+    document: fixture,
+    window: fakeWindow,
+    delayMs: 0,
+    maxPasses: 40,
+    stableSteps: 2,
+  });
+
+  assert.equal(collected.snapshots.length, 4, "every virtualized DeepSeek row should be snapshotted");
+  assert.deepEqual(
+    collected.snapshots.map((s) => s.signature),
+    ["deepseek:key:0", "deepseek:key:1", "deepseek:key:2", "deepseek:key:3"],
+  );
+  // The reasoning-only tail is classified assistant even without an answer marker.
+  assert.deepEqual(
+    collected.snapshots.map((s) => s.role),
+    ["user", "assistant", "user", "assistant"],
+  );
+
+  const conversation = exporter.extractConversation(fixture, {
+    url: fixture.location.href,
+    snapshots: collected.snapshots,
+    captureStats: collected.stats,
+  });
+  // Thinking off: the streaming tail has no exportable content and drops out.
+  assert.deepEqual(
+    conversation.messages.map((m) => m.role),
+    ["User", "Assistant", "User"],
+  );
+  const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-04-30T12:00:00.000Z" });
+  assert.match(markdown, /First answer/);
+  assert.doesNotMatch(markdown, /Reasoning/);
+});
+
 // -------- jsdom integration test --------
 
 const sampleHtmlPath = path.join(__dirname, "fixtures", "chatgpt-sample.html");
@@ -1072,6 +1933,106 @@ test("integration: extracts real Claude sample HTML with correctly nested headin
   for (const line of markdown.split("\n")) {
     assert.doesNotMatch(line, /^[ \t]+#{1,6}[ \t]/, `heading kept leading whitespace: ${JSON.stringify(line)}`);
   }
+
+  dom.window.close();
+});
+
+// Committed sanitized fixtures distilled from the real `_examples/` captures (which
+// stay uncommitted — see CONTRIBUTING.md). Each keeps the semantic hooks of its
+// site with fictional content, so the full jsdom path is exercised in CI.
+function extractFixture(file, url, options = {}) {
+  const html = fs.readFileSync(path.join(__dirname, "fixtures", file), "utf8");
+  const dom = new JSDOM(html, { url });
+  const document = dom.window.document;
+  const conversation = exporter.extractConversation(document, {
+    title: document.title,
+    url,
+    ...options,
+  });
+  return { dom, conversation };
+}
+
+test("integration: sanitized Kimi fixture extracts with thinking stripped and balanced fences", () => {
+  const { dom, conversation } = extractFixture("kimi-sample.html", "https://www.kimi.com/chat/sample");
+  const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-05-18T00:00:00.000Z" });
+
+  assert.equal(conversation.site.id, "kimi");
+  assert.equal(conversation.title, "Orbit Notes Design Doc");
+  assert.deepEqual(conversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(markdown, /#### Overview/);
+  assert.match(markdown, /```python\ndef orbit\(r\):\n    return 2 \* pi \* r\n```/);
+  assert.doesNotMatch(markdown, /outline the sections first/, "thinking must be stripped by default");
+  assert.doesNotMatch(markdown, /复制/, "sticky code header must be stripped");
+  // The flattened KaTeX span exports as visual text with one aggregated warning.
+  assert.match(markdown, /r=sqrt\(x\^2\+y\^2\)/);
+  const mathWarnings = conversation.warnings.filter((w) => w.includes("without an embedded TeX source"));
+  assert.equal(mathWarnings.length, 1);
+  assert.match(mathWarnings[0], /1 math expression was rendered/);
+  const fenceCount = markdown.split("\n").filter((line) => /^`{3,}/.test(line)).length;
+  assert.equal(fenceCount % 2, 0, "code fences must be balanced");
+
+  dom.window.close();
+});
+
+test("integration: sanitized Kimi fixture keeps thinking when the option is on", () => {
+  const { dom, conversation } = extractFixture("kimi-sample.html", "https://www.kimi.com/chat/sample", {
+    includeThinking: true,
+  });
+
+  assert.deepEqual(conversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(conversation.messages[1].markdown, /outline the sections first/);
+
+  dom.window.close();
+});
+
+test("integration: sanitized DeepSeek fixture handles a reasoning-only streaming tail", () => {
+  const { dom, conversation } = extractFixture("deepseek-sample.html", "https://chat.deepseek.com/a/chat/s/sample");
+  const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-05-18T00:00:00.000Z" });
+
+  assert.equal(conversation.site.id, "deepseek");
+  assert.equal(conversation.title, "Orbit Notes Design");
+  // The reasoning-only turn (key 2) is assistant but exports nothing while
+  // thinking is off, so only the two complete messages remain.
+  assert.deepEqual(conversation.messages.map((m) => m.role), ["User", "Assistant"]);
+  assert.match(markdown, /\| Aspect \| Detail \|/);
+  assert.doesNotMatch(markdown, /compare scope and timeline/);
+  assert.doesNotMatch(markdown, /still streaming/);
+
+  dom.window.close();
+});
+
+test("integration: sanitized DeepSeek fixture exports reasoning-only turns when thinking is on", () => {
+  const { dom, conversation } = extractFixture("deepseek-sample.html", "https://chat.deepseek.com/a/chat/s/sample", {
+    includeThinking: true,
+  });
+
+  assert.deepEqual(conversation.messages.map((m) => m.role), ["User", "Assistant", "Assistant"]);
+  assert.match(conversation.messages[1].markdown, /compare scope and timeline/);
+  assert.match(conversation.messages[2].markdown, /still streaming/);
+
+  dom.window.close();
+});
+
+test("integration: sanitized Gemini fixture recovers math, attachments, and exec output", () => {
+  const { dom, conversation } = extractFixture("gemini-sample.html", "https://gemini.google.com/app/sample");
+  const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-05-18T00:00:00.000Z" });
+
+  assert.equal(conversation.site.id, "gemini");
+  assert.equal(conversation.title, "Orbit Notes Design");
+  assert.deepEqual(
+    conversation.messages.map((m) => m.role),
+    ["User", "Assistant", "User", "Assistant"],
+  );
+  assert.match(markdown, /\$r=\\sqrt\{x\^2\+y\^2\}\$/);
+  assert.match(markdown, /```python\nimport math\n/);
+  assert.match(markdown, /\[Generated file: orbit-notes\.csv\]/);
+  // The code-execution channel marker is normalized to a plain `text` fence.
+  assert.match(markdown, /```text\norbit-notes\.csv created successfully\n```/);
+  assert.doesNotMatch(markdown, /code_stdout|code_event_index/);
+  assert.doesNotMatch(markdown, /Open/, "the generated-file download button must not leak");
+  assert.doesNotMatch(markdown, /Copy code/);
+  const fenceCount = markdown.split("\n").filter((line) => /^`{3,}/.test(line)).length;
+  assert.equal(fenceCount % 2, 0, "code fences must be balanced");
 
   dom.window.close();
 });

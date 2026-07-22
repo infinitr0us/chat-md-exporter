@@ -38,10 +38,21 @@
     "[data-testid*='share']",
     "[data-testid*='regenerate']",
     "[data-testid*='message-actions']",
+    // Kimi sticky headers inside code/table blocks (language label + copy button)
+    // and its hidden markmap preview SVGs.
+    ".segment-code .sticky-release",
+    ".markdown-table .sticky-release",
+    ".markdown-preview-content",
+    // Gemini screen-reader-only labels ("You said" / "Gemini said").
+    ".cdk-visually-hidden",
   ];
 
   // Thinking/tool-call/reasoning blocks. Stripped by default; preserved when the
   // `includeThinking` option is set so users can audit chain-of-thought output.
+  // The Kimi/DeepSeek/Gemini containers must be listed here (not just skipped by
+  // the per-site segment pickers) so reasoning-only/streaming fallback paths —
+  // which render a whole turn node — don't leak chain-of-thought when the option
+  // is off.
   const THINKING_REMOVABLE_SELECTORS = [
     "[data-testid='tool-call']",
     "[data-testid='thinking']",
@@ -49,6 +60,9 @@
     "[data-testid*='cot-']",
     ".cot-message",
     "[data-thinking]",
+    ".thinking-container",
+    ".ds-think-content",
+    "thinking-overlay",
   ];
 
   // Generic interactive elements are only stripped when they sit inside a known UI
@@ -78,7 +92,10 @@
   const VISUAL_WRAP_CHAR_LIMIT = 4000;
   const MARKDOWN_MAX_HEADING_LEVEL = 6;
   const ROUND_HEADING_LEVEL = 2;
-  const CORE_VERSION = 1;
+  const CORE_VERSION = 3;
+  // Prefix of the per-equation warning emitted by readMath; extractConversation
+  // aggregates consecutive duplicates into a single counted notice.
+  const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
 
   function detectSite(inputUrl) {
     let url;
@@ -95,6 +112,15 @@
     if (host === "claude.ai" || host.endsWith(".claude.ai")) {
       return { id: "claude", label: "Claude" };
     }
+    if (host === "kimi.com" || host.endsWith(".kimi.com")) {
+      return { id: "kimi", label: "Kimi" };
+    }
+    if (host === "deepseek.com" || host.endsWith(".deepseek.com")) {
+      return { id: "deepseek", label: "DeepSeek" };
+    }
+    if (host === "gemini.google.com") {
+      return { id: "gemini", label: "Gemini" };
+    }
     return null;
   }
 
@@ -102,15 +128,16 @@
     const url = options.url || (doc.location && doc.location.href) || "";
     const site = detectSite(url);
     if (!site) {
-      throw new Error("Unsupported page. Open a ChatGPT or Claude conversation first.");
+      throw new Error("Unsupported page. Open a ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation first.");
     }
 
     const warnings = [];
     const includeThinking = !!options.includeThinking;
     const renderOptions = { includeThinking };
+    const extractor = SITE_EXTRACTORS[site.id] || extractChatGptMessages;
     const rawMessages = options.snapshots && options.snapshots.length > 0
       ? messagesFromSnapshots(options.snapshots, site, renderOptions)
-      : (site.id === "claude" ? extractClaudeMessages(doc, renderOptions) : extractChatGptMessages(doc));
+      : extractor(doc, renderOptions);
 
     const filledMessages = fillUnknownRoles(rawMessages, warnings);
     const messages = filledMessages
@@ -139,8 +166,37 @@
       url,
       title: cleanTitle(options.title || doc.title || "Conversation"),
       messages,
-      warnings: uniqueStrings(warnings),
+      warnings: uniqueStrings(aggregateSourceLessMathWarnings(warnings)),
     };
+  }
+
+  // Kimi math carries no TeX source, so a single conversation can emit dozens of
+  // identical-shape notices (32 in the reference capture). Collapse them into one
+  // counted warning with a small sample so the popup stays readable.
+  function aggregateSourceLessMathWarnings(warnings) {
+    const samples = [];
+    const rest = [];
+    for (const warning of warnings) {
+      if (warning.startsWith(SOURCE_LESS_MATH_WARNING)) {
+        const match = /:\s*"([\s\S]*)"$/.exec(warning);
+        samples.push(match ? match[1] : "");
+      } else {
+        rest.push(warning);
+      }
+    }
+    if (samples.length === 0) {
+      return warnings;
+    }
+    const shown = samples
+      .filter(Boolean)
+      .slice(0, 3)
+      .map((sample) => `"${sample}"`)
+      .join(", ");
+    const detail = shown ? ` (e.g. ${shown}${samples.length > 3 ? ", ..." : ""})` : "";
+    rest.push(
+      `${samples.length} math ${samples.length === 1 ? "expression was" : "expressions were"} rendered without an embedded TeX source${detail}; flattened visual text was exported instead.`,
+    );
+    return rest;
   }
 
   function fillUnknownRoles(messages, warnings) {
@@ -167,19 +223,40 @@
     for (const snap of snapshots) {
       if (!snap || !snap.clone) continue;
       if (snap.role === "turn-pair") {
-        const userNode = queryOne(snap.clone, "[data-testid='user-message'], .font-user-message");
-        const assistantNodes = findClaudeAssistantContentNodes(snap.clone, renderOptions);
-        if (userNode) {
-          out.push({ node: userNode, role: "user" });
-        }
-        if (assistantNodes.length > 0) {
-          out.push({ nodes: assistantNodes, role: "assistant" });
-        }
+        out.push(...splitTurnPairSnapshot(site.id, snap.clone, renderOptions));
         continue;
       }
-      out.push({ node: snap.clone, role: snap.role || null });
+      out.push(...refineSnapshotMessage(site.id, snap.clone, snap.role, renderOptions));
     }
     return out;
+  }
+
+  function splitTurnPairSnapshot(siteId, clone, renderOptions) {
+    if (siteId === "gemini") {
+      return splitGeminiTurnPair(clone, renderOptions);
+    }
+    const messages = [];
+    const userNode = queryOne(clone, "[data-testid='user-message'], .font-user-message");
+    const assistantNodes = findClaudeAssistantContentNodes(clone, renderOptions);
+    if (userNode) {
+      messages.push({ node: userNode, role: "user" });
+    }
+    if (assistantNodes.length > 0) {
+      messages.push({ nodes: assistantNodes, role: "assistant" });
+    }
+    return messages;
+  }
+
+  // Snapshot clones hold the same turn nodes the live extractors refine, so route
+  // them through the same per-site logic to keep both paths consistent.
+  function refineSnapshotMessage(siteId, node, role, renderOptions) {
+    if (siteId === "kimi") {
+      return refineKimiMessage(node, role, renderOptions);
+    }
+    if (siteId === "deepseek") {
+      return refineDeepseekMessage(node, role, renderOptions);
+    }
+    return [{ node, role: role || null }];
   }
 
   function extractChatGptMessages(doc) {
@@ -276,6 +353,139 @@
     return responseNode ? [responseNode] : [];
   }
 
+  // Kimi (kimi.com): flat list of .chat-content-item-{user,assistant} items keyed by
+  // data-archer-id. Class names are the stable surface; data-v-* attributes are Vue
+  // scoped-style hashes that change per build and must not be selected on.
+  function extractKimiMessages(doc, renderOptions = {}) {
+    return listKimiTurns(doc).flatMap((turn) => refineKimiMessage(turn.node, turn.role, renderOptions));
+  }
+
+  function listKimiTurns(doc) {
+    return queryAll(doc, ".chat-content-item-user, .chat-content-item-assistant")
+      .map((node) => {
+        const archerId = attr(node, "data-archer-id").trim();
+        return {
+          node,
+          role: matchesSelector(node, ".chat-content-item-user") ? "user" : "assistant",
+          signature: archerId ? `kimi:id:${archerId}` : textSignature(node, "kimi"),
+        };
+      })
+      .filter((turn) => turn.signature);
+  }
+
+  function refineKimiMessage(node, role, renderOptions = {}) {
+    if (role === "user") {
+      return [{ node: queryOne(node, ".user-content") || node, role: "user" }];
+    }
+    const segments = [];
+    if (renderOptions.includeThinking) {
+      segments.push(...queryAll(node, ".thinking-container .toolcall-content .markdown"));
+    }
+    // The direct-child combinator keeps the thinking block's own .markdown-container
+    // (nested deeper under .container-block) out of the answer segments.
+    segments.push(...queryAll(node, ".segment-content-box > .markdown-container > .markdown"));
+    const substantive = uniqueNodes(segments).filter(hasSubstantiveContent);
+    if (substantive.length === 0) {
+      return [{ node: queryOne(node, ".segment-content-box") || node, role: "assistant" }];
+    }
+    return [{ nodes: substantive, role: "assistant" }];
+  }
+
+  // DeepSeek (chat.deepseek.com): virtualized list where each .ds-message holds one
+  // message. Assistant messages carry .ds-assistant-message-main-content; user
+  // messages are unmarked plain text. No stable message ids — only the positional
+  // data-virtual-list-item-key on the wrapper.
+  function extractDeepseekMessages(doc, renderOptions = {}) {
+    return listDeepseekTurns(doc).flatMap((turn) => refineDeepseekMessage(turn.node, turn.role, renderOptions));
+  }
+
+  function listDeepseekTurns(doc) {
+    return queryAll(doc, ".ds-message")
+      .map((node) => {
+        const holder = typeof node.closest === "function" ? node.closest("[data-virtual-list-item-key]") : null;
+        const key = holder ? attr(holder, "data-virtual-list-item-key").trim() : "";
+        // Assistant while reasoning-only too: during streaming the answer marker
+        // .ds-assistant-message-main-content doesn't exist yet, but .ds-think-content
+        // only ever appears on assistant turns. Without this, a reasoning-only
+        // node is misclassified as user and its thinking is exported by the user path.
+        const isAssistant = queryOne(node, ".ds-assistant-message-main-content") || queryOne(node, ".ds-think-content");
+        return {
+          node,
+          role: isAssistant ? "assistant" : "user",
+          signature: key ? `deepseek:key:${key}` : textSignature(node, "deepseek"),
+        };
+      })
+      .filter((turn) => turn.signature);
+  }
+
+  function refineDeepseekMessage(node, role, renderOptions = {}) {
+    if (role === "user") {
+      return [{ node, role: "user" }];
+    }
+    const segments = [];
+    if (renderOptions.includeThinking) {
+      segments.push(...queryAll(node, ".ds-think-content .ds-markdown"));
+    }
+    const answer = queryOne(node, ".ds-assistant-message-main-content");
+    if (answer) {
+      segments.push(answer);
+    }
+    if (segments.length === 0) {
+      return [{ node, role: "assistant" }];
+    }
+    return [{ nodes: uniqueNodes(segments), role: "assistant" }];
+  }
+
+  // Gemini (gemini.google.com): each .conversation-container pairs one <user-query>
+  // with one <model-response>, like Claude's turn pairs. The container id is the
+  // stable turn id (also embedded in response ids as r_<id>). data-test-id (with a
+  // dash) is the stable hook; Angular _ngcontent-*/ng-star-inserted attributes are
+  // build-specific and must not be selected on.
+  function extractGeminiMessages(doc, renderOptions = {}) {
+    return listGeminiTurnPairs(doc).flatMap((turn) => splitGeminiTurnPair(turn.node, renderOptions));
+  }
+
+  function listGeminiTurnPairs(doc) {
+    return uniqueNodes(queryAll(doc, ".conversation-container"))
+      .filter((node) => queryOne(node, "user-query") || queryOne(node, "model-response"))
+      .map((node) => ({
+        node,
+        role: "turn-pair",
+        signature: stableSignature(node, "pair") || textSignature(node, "pair"),
+      }))
+      .filter((turn) => turn.signature);
+  }
+
+  function splitGeminiTurnPair(container, renderOptions = {}) {
+    const messages = [];
+    const userContent = queryOne(container, "user-query .query-text") || queryOne(container, "user-query");
+    if (userContent) {
+      messages.push({ node: userContent, role: "user" });
+    }
+    const segments = [];
+    if (renderOptions.includeThinking) {
+      segments.push(...queryAll(container, "model-response thinking-overlay").filter(hasSubstantiveContent));
+    }
+    const answer =
+      queryOne(container, "model-response message-content .markdown") ||
+      queryOne(container, "model-response .markdown");
+    if (answer) {
+      segments.push(answer);
+    }
+    if (segments.length > 0) {
+      messages.push({ nodes: uniqueNodes(segments), role: "assistant" });
+    }
+    return messages;
+  }
+
+  const SITE_EXTRACTORS = {
+    chatgpt: extractChatGptMessages,
+    claude: extractClaudeMessages,
+    kimi: extractKimiMessages,
+    deepseek: extractDeepseekMessages,
+    gemini: extractGeminiMessages,
+  };
+
   function addCandidates(target, nodes, role, roleFactory) {
     for (const node of nodes) {
       target.push({
@@ -331,10 +541,31 @@
           return "";
         }
         const contentNode = findContentNode(node);
+        // findContentNode can select a descendant of a stripped container (e.g. a
+        // .markdown nested inside a thinking block), bypassing the per-node removal
+        // check in nodeToMarkdown. Honor removability along the whole ancestor
+        // chain so stripped reasoning cannot leak back in through this shortcut.
+        if (isRemovableWithin(contentNode, node, state)) {
+          return "";
+        }
         return cleanMessageMarkdown(nodeToMarkdown(contentNode, state));
       })
       .filter(Boolean)
       .join("\n\n");
+  }
+
+  function isRemovableWithin(contentNode, boundaryNode, state) {
+    let current = contentNode;
+    while (current && current.nodeType === ELEMENT_NODE) {
+      if (isRemovableNode(current, state)) {
+        return true;
+      }
+      if (current === boundaryNode) {
+        break;
+      }
+      current = current.parentElement;
+    }
+    return false;
   }
 
   function nodeToMarkdown(node, state) {
@@ -360,6 +591,11 @@
     }
 
     const tag = node.localName || node.tagName.toLowerCase();
+    // Kimi renders prose paragraphs as <div class="paragraph"> instead of <p>;
+    // treat them as blocks so consecutive paragraphs don't merge into one line.
+    if (tag === "div" && /(^|\s)paragraph(\s|$)/.test(String(node.className || ""))) {
+      return block(renderChildren(node, state));
+    }
     switch (tag) {
       case "br":
         return "\n";
@@ -374,6 +610,16 @@
         return renderHeading(node, state, Number(tag.slice(1)));
       case "pre":
         return renderCodeBlock(node);
+      case "code-block":
+        // Gemini wraps fenced code in a custom <code-block> element holding a
+        // .code-block-decoration header (language label + copy/download buttons)
+        // and a plain <code> body — render it as a fenced block, not inline code.
+        return renderCodeBlock(node);
+      case "generated-file":
+        // Gemini attachment card for a file it generated. Not interactive chrome:
+        // the filename is substantive, so keep a stable placeholder and drop only
+        // the Open/Download button inside.
+        return renderGeneratedFile(node);
       case "code":
         return renderInlineCode(node.textContent);
       case "ul":
@@ -439,7 +685,7 @@
 
     const fallbackText = cleanInline(node.textContent || "");
     if (fallbackText) {
-      state.warnings.push(`Math was rendered without an embedded TeX source: "${truncate(fallbackText, 80)}"`);
+      state.warnings.push(`${SOURCE_LESS_MATH_WARNING}: "${truncate(fallbackText, 80)}"`);
     }
     return { fallbackText, display };
   }
@@ -499,8 +745,19 @@
 
   function renderCodeBlock(node) {
     const code = queryOne(node, "code") || node;
-    const language = detectCodeLanguage(code, node);
-    const source = extractCodeText(code);
+    let language = detectCodeLanguage(code, node);
+    let source = extractCodeText(code);
+    // Gemini code-execution output starts its code text with an internal channel
+    // marker line (e.g. ```text?code_stdout&code_event_index=1). Drop the marker
+    // and keep only its safe language prefix rather than leaking the metadata
+    // into the export as a bogus fence info string.
+    const execMarker = /^\s*```([A-Za-z0-9_+#.-]*)\?code_[^\n]*(?:\n|$)/.exec(source);
+    if (execMarker) {
+      source = source.slice(execMarker[0].length).replace(/\n*$/, "");
+      if (!language) {
+        language = normalizeLanguageLabel(execMarker[1]) || "text";
+      }
+    }
     const fence = createBacktickFence(source, 3);
     return `\n${fence}${language}\n${source}\n${fence}\n\n`;
   }
@@ -752,11 +1009,15 @@
   function findHeaderCodeLanguageLabel(blockNode) {
     // Prefer an explicit code-block parent's sticky header; fall back to any sticky
     // descendant only when its text is short enough to plausibly be a language label.
+    // Gemini instead labels blocks via a .code-block-decoration header that also
+    // contains "Copy code"/"Download code" button text — strip that before judging.
     const containers = collectCodeBlockAncestors(blockNode);
     for (const container of containers) {
-      const header = queryOne(container, "[class*='sticky']");
+      const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration']");
       if (!header) continue;
-      const raw = String(header.textContent || "").trim();
+      const raw = String(header.textContent || "")
+        .replace(/\s*(?:copy|download)\s+code\s*/gi, " ")
+        .trim();
       if (raw.length === 0 || raw.length > 24) continue;
       const normalized = normalizeLanguageLabel(raw);
       if (normalized) return normalized;
@@ -893,6 +1154,23 @@
   function renderFigure(node, state) {
     const inner = renderChildren(node, state).trim();
     return inner ? `${inner}\n\n` : "";
+  }
+
+  function renderGeneratedFile(node) {
+    // The card's [data-test-id='file-name'] element carries the full filename in
+    // its title; its visible text drops the extension, with .file-type-lr holding
+    // the bare type ("MD"). No durable download URL exists in the DOM (the img is
+    // just a file-type icon), so a plain placeholder is the faithful rendering.
+    const nameNode = queryOne(node, "[data-test-id='file-name']") || queryOne(node, "[class*='file-name']");
+    let name = nameNode ? firstNonEmpty(attr(nameNode, "title"), cleanInline(nameNode.textContent || "")) : "";
+    if (name && !/\.[A-Za-z0-9]{1,8}$/.test(name)) {
+      const typeNode = queryOne(node, "[class*='file-type']");
+      const type = typeNode ? cleanInline(typeNode.textContent || "").toLowerCase() : "";
+      if (type && /^[a-z0-9]{1,8}$/.test(type)) {
+        name = `${name}.${type}`;
+      }
+    }
+    return `\n[Generated file: ${name || "attachment"}]\n\n`;
   }
 
   function renderTable(node, state) {
@@ -1113,6 +1391,15 @@
         signature: stableSignature(node, "msg") || textSignature(node, "msg"),
       })).filter((turn) => turn.signature);
     }
+    if (site.id === "kimi") {
+      return listKimiTurns(doc);
+    }
+    if (site.id === "deepseek") {
+      return listDeepseekTurns(doc);
+    }
+    if (site.id === "gemini") {
+      return listGeminiTurnPairs(doc);
+    }
     const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
     if (pairs.length > 0) {
       return pairs.map((node) => ({
@@ -1214,7 +1501,13 @@
     const media = queryAll(node, "img")
       .map((image) => [attr(image, "src"), attr(image, "data-src"), attr(image, "alt")].join("\u0000"))
       .join("\u0001");
-    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}`;
+    // Math-source attributes (Gemini's data-math et al.) can be hydrated after the
+    // first capture pass without changing the rendered text. Hash them too, or the
+    // registry keeps a stale clone and the export loses the recovered TeX source.
+    const math = queryAll(node, "[data-latex], [data-tex], [data-math], [data-math-source]")
+      .map((el) => [attr(el, "data-latex"), attr(el, "data-tex"), attr(el, "data-math"), attr(el, "data-math-source")].join("\u0000"))
+      .join("\u0001");
+    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}`;
   }
 
   async function collectVirtualizedConversation(options = {}) {
@@ -1672,7 +1965,7 @@
   }
 
   function cleanTitle(title) {
-    return cleanInline(title).replace(/\s+[-–—|]\s+(ChatGPT|Claude).*$/i, "") || "Conversation";
+    return cleanInline(title).replace(/\s+[-–—|]\s+(ChatGPT|Claude|Kimi|DeepSeek|Google Gemini|Gemini).*$/i, "") || "Conversation";
   }
 
   function titleCase(value) {

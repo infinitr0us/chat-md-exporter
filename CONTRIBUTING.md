@@ -35,19 +35,30 @@ npm run icons  # regenerates the PNG icon set (only if you change the generator)
 ```
 
 Add or update tests for any behavior change. Unit tests build DOM fixtures
-programmatically with the helpers in `tests/dom-helpers.js`; the integration test
-exercises the extractor against a realistic ChatGPT DOM in
-`tests/fixtures/chatgpt-sample.html`.
+programmatically with the helpers in `tests/dom-helpers.js`; the integration tests
+exercise the extractor against realistic per-site DOMs in `tests/fixtures/`
+(ChatGPT, Kimi, DeepSeek, and Gemini samples).
 
 ## ⚠️ Never commit real conversation data
 
 The bundled fixtures are **synthetic**. Do not replace them with saved copies of your
-own ChatGPT or Claude conversations — that content would be published in the repo and
+own ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations — that content would be published in the repo and
 its git history.
 
 To test against a **real** Claude transcript locally, save it as
 `_examples/claude/claude-sample.html`. The `_examples/` directory is git-ignored, and
 the corresponding integration test skips automatically when the file is absent.
+
+Saved "Webpage, Complete" captures leak more than the conversation: sidebar history
+titles, your account name/email/avatar, and sometimes **live session tokens** in
+serialized state. Before working with any capture, scan it:
+
+```bash
+npm run scan -- "_examples/kimi/Kimi.html"
+```
+
+The raw sweeps (emails, bearer tokens, avatar URLs) gate the exit code; the DOM
+sections list sidebar titles and identity elements for manual review.
 
 ## Coding conventions
 
@@ -64,6 +75,6 @@ the corresponding integration test skips automatically when the file is absent.
 
 ## Reporting bugs
 
-Open an issue with the site (ChatGPT or Claude), Chrome version, and steps to reproduce.
+Open an issue with the site (ChatGPT, Claude, Kimi, DeepSeek, or Gemini), Chrome version, and steps to reproduce.
 For extraction problems, describe the conversation shape (long/virtualized, code blocks,
 math, images, thinking blocks) — **without** pasting private conversation content.
