@@ -2,6 +2,10 @@
 
 A self-contained Manifest V3 extension that exports the current ChatGPT or Claude conversation to a structured Markdown file.
 
+![Chat Markdown Exporter popup](docs/popup-preview.svg)
+
+<sub>UI preview rendered from the extension's own stylesheet. To swap in a real screenshot, load the unpacked extension (see below), capture the popup, and save it as <code>docs/popup-preview.png</code> — then update the image path above.</sub>
+
 ## What changed vs v1
 
 | Area | v1 | v2 |
