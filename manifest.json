@@ -3,7 +3,7 @@
   "minimum_chrome_version": "116",
   "name": "Chat Markdown Exporter (v2)",
   "description": "Export ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations to Markdown with LaTeX math, images, and virtualization support.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "permissions": ["activeTab", "scripting", "downloads", "storage", "offscreen"],
   "background": {
     "service_worker": "src/background.js"

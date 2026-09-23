@@ -32,12 +32,13 @@ Please run both before opening a pull request — CI runs the same commands:
 npm test       # full suite via jsdom (node --test)
 npm run check  # validates manifest, icons, and JS syntax
 npm run icons  # regenerates the PNG icon set (only if you change the generator)
+npm run package # builds dist/chat-md-exporter-v2/ + the release zip (runtime files only)
 ```
 
 Add or update tests for any behavior change. Unit tests build DOM fixtures
 programmatically with the helpers in `tests/dom-helpers.js`; the integration tests
 exercise the extractor against realistic per-site DOMs in `tests/fixtures/`
-(ChatGPT, Kimi, DeepSeek, and Gemini samples).
+(ChatGPT, Claude, Kimi, DeepSeek, and Gemini samples).
 
 ## ⚠️ Never commit real conversation data
 
@@ -45,9 +46,9 @@ The bundled fixtures are **synthetic**. Do not replace them with saved copies of
 own ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations — that content would be published in the repo and
 its git history.
 
-To test against a **real** Claude transcript locally, save it as
-`_examples/claude/claude-sample.html`. The `_examples/` directory is git-ignored, and
-the corresponding integration test skips automatically when the file is absent.
+To test against a **real** Claude transcript locally, save it (any `.html` name) into
+`_examples/claude/`. The `_examples/` directory is git-ignored, and the corresponding
+integration test skips automatically when no capture is present.
 
 Saved "Webpage, Complete" captures leak more than the conversation: sidebar history
 titles, your account name/email/avatar, and sometimes **live session tokens** in

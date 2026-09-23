@@ -58,13 +58,21 @@ function createChromeMock(overrides = {}) {
       },
     },
     downloads: {
-      onDeterminingFilename: { addListener: (fn) => listeners.determiningFilename.push(fn) },
+      onDeterminingFilename: {
+        addListener: (fn) => listeners.determiningFilename.push(fn),
+        removeListener: (fn) => {
+          listeners.determiningFilename = listeners.determiningFilename.filter((item) => item !== fn);
+        },
+      },
       onChanged: { addListener: (fn) => listeners.changed.push(fn) },
       onErased: { addListener: (fn) => listeners.erased.push(fn) },
       download: async (options) => {
         state.downloadCalls.push(options);
         if (state.failDownload) {
           throw new Error(state.failDownload);
+        }
+        if (state.rejectFilename && state.rejectFilename.test(options.filename)) {
+          throw new Error("Invalid filename");
         }
         const id = state.nextDownloadId;
         state.nextDownloadId += 1;
@@ -250,4 +258,47 @@ test("offscreen document revokes URLs, closes itself when empty, and expires orp
   }
   assert.equal(revoked.length, 2, "orphaned URL expired");
   assert.equal(closeCalls, 2);
+});
+
+test("the filename listener is registered only while one of our downloads is pending", async () => {
+  const mock = createChromeMock();
+  const handler = loadBackground(mock);
+  assert.equal(mock.listeners.determiningFilename.length, 0, "idle worker must not join filename arbitration");
+
+  const response = await startExport(handler, 11);
+  assert.equal(response.ok, true);
+  assert.equal(mock.listeners.determiningFilename.length, 1, "listener present while our download is pending");
+
+  // Another extension's / the user's download is left alone.
+  let unrelated;
+  mock.listeners.determiningFilename[0]({ url: "https://example.com/file.zip" }, (s) => { unrelated = s; });
+  assert.equal(unrelated, undefined);
+  assert.equal(mock.listeners.determiningFilename.length, 1);
+
+  let suggested;
+  const ourUrl = mock.state.downloadCalls[0].url;
+  mock.listeners.determiningFilename[0]({ url: ourUrl }, (s) => { suggested = s; });
+  assert.equal(suggested.filename, "chat.md");
+  assert.equal(suggested.conflictAction, "uniquify");
+  // Removing the listener inside its own callback would cancel the pending
+  // suggestion, so it stays until the download reaches a terminal state.
+  assert.equal(mock.listeners.determiningFilename.length, 1);
+
+  mock.listeners.changed[0]({ id: 1, state: { current: "complete" } });
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(mock.listeners.determiningFilename.length, 0, "listener removed once nothing is pending");
+});
+
+test("a filename Chrome rejects as invalid falls back to a safe name instead of failing the export", async () => {
+  const mock = createChromeMock({ exportResult: { ...EXPORT_RESULT, filename: "chatgpt-bad‍name.md" } });
+  mock.state.rejectFilename = /‍/;
+  const handler = loadBackground(mock);
+
+  const response = await startExport(handler, 12);
+
+  assert.equal(response.ok, true);
+  assert.equal(mock.state.downloadCalls.length, 2);
+  assert.match(mock.state.downloadCalls[1].filename, /^chat-export-\d{8}T\d{6}Z\.md$/);
+  assert.equal(mock.state.downloadCalls[1].url, mock.state.downloadCalls[0].url, "same blob is reused");
 });

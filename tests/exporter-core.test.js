@@ -314,7 +314,9 @@ test("uses collision-safe Markdown cleanup and fences longer than code content",
     exportedAt: "2026-04-30T12:00:00.000Z",
   });
 
-  assert.equal((assistant.markdown.match(/__CODE_BLOCK_0/g) || []).length, 1);
+  // The literal text survives (escaped so its underscores cannot form emphasis)
+  // and is never mistaken for an internal code placeholder.
+  assert.equal((assistant.markdown.match(/\\_\\_CODE_BLOCK_0/g) || []).length, 1);
   assert.match(
     markdown,
     /````js\nconst marker = "```";\n\n\nconsole\.log\(marker\);\n````/,
@@ -1897,11 +1899,16 @@ test("integration: extracts real ChatGPT sample HTML via jsdom", { skip: !sample
   dom.window.close();
 });
 
-// Optional local-only fixture: drop a saved claude.ai transcript here to exercise the
-// extractor against real Claude DOM. The `_examples/` directory is git-ignored, so this
-// test skips automatically when the file is absent (e.g. on a fresh clone or in CI).
-const claudeSamplePath = path.join(__dirname, "..", "_examples", "claude", "claude-sample.html");
-const claudeSampleExists = fs.existsSync(claudeSamplePath);
+// Optional local-only fixture: drop a saved claude.ai transcript (any *.html) into
+// _examples/claude/ to exercise the extractor against real Claude DOM. The
+// `_examples/` directory is git-ignored, so this test skips automatically when no
+// capture is present (e.g. on a fresh clone or in CI).
+const claudeExamplesDir = path.join(__dirname, "..", "_examples", "claude");
+const claudeSampleName = fs.existsSync(claudeExamplesDir)
+  ? fs.readdirSync(claudeExamplesDir).filter((name) => /\.html?$/i.test(name)).sort()[0]
+  : undefined;
+const claudeSamplePath = claudeSampleName ? path.join(claudeExamplesDir, claudeSampleName) : "";
+const claudeSampleExists = Boolean(claudeSampleName);
 
 test("integration: extracts real Claude sample HTML with correctly nested headings", { skip: !claudeSampleExists }, () => {
   const html = fs.readFileSync(claudeSamplePath, "utf8");

@@ -38,10 +38,13 @@
     "[data-testid*='share']",
     "[data-testid*='regenerate']",
     "[data-testid*='message-actions']",
-    // Kimi sticky headers inside code/table blocks (language label + copy button)
-    // and its hidden markmap preview SVGs.
-    ".segment-code .sticky-release",
-    ".markdown-table .sticky-release",
+    // ChatGPT's "Show more / Show less" expander on long user bubbles.
+    "[data-testid*='collapsible-user-message-toggle']",
+    // Kimi sticky headers inside code/table/preview blocks (language label, copy
+    // and preview buttons) and its hidden markmap preview SVGs. Preview-capable
+    // code blocks (Markdown/HTML/Mermaid) put the header under .markdown-code,
+    // not .segment-code, so match the header class itself.
+    ".sticky-release",
     ".markdown-preview-content",
     // Gemini screen-reader-only labels ("You said" / "Gemini said").
     ".cdk-visually-hidden",
@@ -89,10 +92,29 @@
     "menu",
   ]);
 
+  // Elements whose rendered Markdown is a block of its own. Used to keep blocks on
+  // separate lines from adjacent inline content and to drop the insignificant
+  // whitespace text nodes that source markup leaves between them.
+  const BLOCK_TAGS = new Set([
+    "address", "article", "aside", "blockquote", "code-block", "dd", "details", "div",
+    "dl", "dt", "figcaption", "figure", "footer", "generated-file", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
+    "summary", "table", "ul",
+  ]);
+
   const VISUAL_WRAP_CHAR_LIMIT = 4000;
   const MARKDOWN_MAX_HEADING_LEVEL = 6;
   const ROUND_HEADING_LEVEL = 2;
-  const CORE_VERSION = 3;
+  const TURN_HEADING_LEVEL = ROUND_HEADING_LEVEL + 1;
+  // Fenced code is rendered to an opaque placeholder line and spliced back in only
+  // after all line-based cleanup and heading shifting, so those passes can never
+  // rewrite code. The HTML parser drops NUL from text, so page content won't collide.
+  const CODE_PLACEHOLDER_RE = /\u0000CODE(\d+)\u0000/;
+  // <br> is emitted as this sentinel + newline and becomes a Markdown hard break
+  // ("\" + newline) at the end, so a break at a block's edge can be dropped
+  // without confusing it with a literal trailing backslash in the text.
+  const HARD_BREAK = "\u0002";
+  const CORE_VERSION = 4;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -140,21 +162,37 @@
       : extractor(doc, renderOptions);
 
     const filledMessages = fillUnknownRoles(rawMessages, warnings);
+    const renderStats = { thinkingBlocks: 0 };
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
-        markdown: renderMessageMarkdown(message, warnings, { includeThinking }),
+        markdown: renderMessageMarkdown(message, warnings, { includeThinking, renderStats }),
       }))
       .filter((message) => message.markdown.length > 0);
 
     if (messages.length === 0) {
       warnings.push("No chat messages were found on the page. The site layout may have changed.");
     }
+    if (includeThinking && renderStats.thinkingBlocks === 0 && messages.length > 0) {
+      // Claude and Gemini only put reasoning in the DOM while its panel is
+      // expanded (current Gemini never does); say so instead of silently
+      // exporting nothing for an option the user turned on.
+      warnings.push(
+        "\"Include thinking\" is on, but no thinking/reasoning content was found on the page. Expand the thinking panels before exporting; some sites do not expose it at all.",
+      );
+    }
+
+    if (queryOne(doc, "[data-is-streaming='true'], [data-testid='stop-button']")) {
+      warnings.push("A response was still being generated when the export ran; the last message may be incomplete.");
+    }
 
     if (options.captureStats && options.captureStats.passes != null) {
       const stats = options.captureStats;
       if (stats.truncated) {
         warnings.push("The scroll pass limit was reached before the end of the conversation — the export may be incomplete. Try exporting again.");
+      }
+      if (stats.historyIncomplete) {
+        warnings.push("Older messages were still loading when the scan moved on — the beginning of the conversation may be missing. Try exporting again.");
       }
       if (stats.snapshotCount > 0 && stats.snapshotCount > messages.length * 2) {
         warnings.push(`Captured ${stats.snapshotCount} message snapshots but only ${messages.length} were rendered to Markdown — some may have been filtered as empty.`);
@@ -167,6 +205,10 @@
       title: cleanTitle(options.title || doc.title || "Conversation"),
       messages,
       warnings: uniqueStrings(aggregateSourceLessMathWarnings(warnings)),
+      // Message headings are already nested beneath the turn heading (computed
+      // while code was still opaque); serializeMarkdown must not re-derive them
+      // from the final text, where code lines can look like headings.
+      headingsNormalized: true,
     };
   }
 
@@ -235,16 +277,7 @@
     if (siteId === "gemini") {
       return splitGeminiTurnPair(clone, renderOptions);
     }
-    const messages = [];
-    const userNode = queryOne(clone, "[data-testid='user-message'], .font-user-message");
-    const assistantNodes = findClaudeAssistantContentNodes(clone, renderOptions);
-    if (userNode) {
-      messages.push({ node: userNode, role: "user" });
-    }
-    if (assistantNodes.length > 0) {
-      messages.push({ nodes: assistantNodes, role: "assistant" });
-    }
-    return messages;
+    return splitClaudeTurn(clone, renderOptions);
   }
 
   // Snapshot clones hold the same turn nodes the live extractors refine, so route
@@ -307,28 +340,47 @@
 
   function extractClaudeTurnPairs(doc, renderOptions = {}) {
     const containers = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
-    const messages = [];
-    for (const container of containers) {
-      const userNode = queryOne(container, "[data-testid='user-message'], .font-user-message");
-      const assistantNodes = findClaudeAssistantContentNodes(container, renderOptions);
+    return containers.flatMap((container) => splitClaudeTurn(container, renderOptions));
+  }
 
-      if (userNode) {
-        messages.push({ node: userNode, role: "user" });
-      }
-      if (assistantNodes.length > 0) {
-        messages.push({ nodes: assistantNodes, role: "assistant" });
-      }
+  // Shared by the live and snapshot paths. File attachments render as chips next
+  // to (not inside) the user bubble, so collect them from the turn container.
+  function splitClaudeTurn(container, renderOptions = {}) {
+    const messages = [];
+    const userNode = queryOne(container, "[data-testid='user-message'], .font-user-message");
+    if (userNode) {
+      const attachments = queryAll(container, CLAUDE_ATTACHMENT_SELECTOR).filter(
+        (chip) => !closestWithin(chip, ".font-claude-response, [data-is-streaming]", container),
+      );
+      messages.push({ nodes: [...attachments, userNode], role: "user" });
+    }
+    const assistantNodes = findClaudeAssistantContentNodes(container, renderOptions);
+    if (assistantNodes.length > 0) {
+      messages.push({ nodes: assistantNodes, role: "assistant" });
     }
     return messages;
   }
 
+  const CLAUDE_ATTACHMENT_SELECTOR = "[data-testid='file-thumbnail']";
+  const CLAUDE_ARTIFACT_SELECTOR = "[class*='group/artifact-block']";
+
   function findClaudeAssistantContentNodes(container, renderOptions = {}) {
-    const markdownSegments = uniqueNodes(
-      queryAll(
-        container,
-        ".font-claude-response .standard-markdown, [data-is-streaming] .standard-markdown",
-      ),
-    ).filter(hasSubstantiveContent);
+    // Artifact cards sit beside the Markdown segments; their content lives in a
+    // side panel that is not in the conversation DOM, so keep a placeholder in
+    // document order rather than dropping all trace of the deliverable.
+    const markdownSegments = dedupeContained(
+      uniqueNodes(
+        queryAll(
+          container,
+          [
+            ".font-claude-response .standard-markdown",
+            "[data-is-streaming] .standard-markdown",
+            `.font-claude-response ${CLAUDE_ARTIFACT_SELECTOR}`,
+            `[data-is-streaming] ${CLAUDE_ARTIFACT_SELECTOR}`,
+          ].join(", "),
+        ),
+      ).filter(hasSubstantiveContent),
+    ).sort(compareNodePosition);
 
     if (renderOptions.includeThinking) {
       const responseNode = queryOne(container, ".font-claude-response, [data-is-streaming]");
@@ -533,14 +585,27 @@
   }
 
   function renderMessageMarkdown(message, warnings, renderOptions = {}) {
-    const state = { warnings, includeThinking: !!renderOptions.includeThinking };
-    const nodes = message.nodes && message.nodes.length > 0 ? message.nodes : [message.node];
-    return nodes
+    const state = {
+      warnings,
+      includeThinking: !!renderOptions.includeThinking,
+      renderStats: renderOptions.renderStats || { thinkingBlocks: 0 },
+      codeBlocks: [],
+      // User turns are plain text the site shows with white-space: pre-wrap; their
+      // newlines and indentation are content, and the text is Markdown source as
+      // typed, so it is emitted verbatim rather than escaped.
+      preserveWhitespace: String(message.role || "").toLowerCase() === "user",
+      inTable: false,
+    };
+    const refined = Boolean(message.nodes && message.nodes.length > 0);
+    const nodes = refined ? message.nodes : [message.node];
+    const body = nodes
       .map((node) => {
         if (!node) {
           return "";
         }
-        const contentNode = findContentNode(node);
+        // Per-site refiners already hand over exact content segments; only the
+        // generic single-node path needs to search for the content container.
+        const contentNode = refined ? node : findContentNode(node);
         // findContentNode can select a descendant of a stripped container (e.g. a
         // .markdown nested inside a thinking block), bypassing the per-node removal
         // check in nodeToMarkdown. Honor removability along the whole ancestor
@@ -548,10 +613,74 @@
         if (isRemovableWithin(contentNode, node, state)) {
           return "";
         }
-        return cleanMessageMarkdown(nodeToMarkdown(contentNode, state));
+        const markdown = cleanMessageMarkdown(nodeToMarkdown(contentNode, state));
+        if (markdown && state.includeThinking && closestWithin(contentNode, THINKING_REMOVABLE_SELECTORS.join(", "), null)) {
+          state.renderStats.thinkingBlocks += 1;
+        }
+        return markdown;
       })
       .filter(Boolean)
       .join("\n\n");
+    // Code is still opaque here, so heading detection only ever sees prose.
+    const nested = normalizeMarkdownHeadingLevels(closeUnterminatedFence(body), TURN_HEADING_LEVEL);
+    // Trim blank lines only: leading spaces of verbatim user text are content.
+    return expandCodePlaceholders(finalizeHardBreaks(nested), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+  }
+
+  // Verbatim user text can open a fence it never closes (a truncated paste);
+  // left open, it would swallow every later turn of the export into code.
+  function closeUnterminatedFence(markdown) {
+    let fence = null;
+    for (const line of String(markdown || "").split("\n")) {
+      if (fence) {
+        if (isFenceClosing(line, fence)) {
+          fence = null;
+        }
+      } else {
+        fence = readFenceOpening(line);
+      }
+    }
+    // Close it inside the same container (blockquote / list item) it opened in.
+    return fence ? `${markdown}\n${fence.prefix}${fence.character.repeat(fence.length)}` : markdown;
+  }
+
+  function finalizeHardBreaks(markdown) {
+    return String(markdown || "")
+      .replace(/\u0002[ \t]*(?=\n[ \t>]*\S)/g, "\\")
+      .replace(/\u0002/g, "");
+  }
+
+  // Replace each placeholder line with its fenced block. The placeholder line's
+  // prefix (list indentation and/or blockquote markers) is repeated on every
+  // line of the block so the code stays inside its container.
+  function expandCodePlaceholders(markdown, codeBlocks) {
+    if (!codeBlocks || codeBlocks.length === 0) {
+      return markdown;
+    }
+    return String(markdown || "")
+      .split("\n")
+      .map((line) => {
+        const match = CODE_PLACEHOLDER_RE.exec(line);
+        if (!match) {
+          return line;
+        }
+        const block = codeBlocks[Number(match[1])];
+        if (block == null) {
+          return line.replace(CODE_PLACEHOLDER_RE, "");
+        }
+        const prefix = line.slice(0, match.index);
+        // A list marker on the placeholder line becomes plain indentation on the
+        // following lines; blockquote markers repeat as-is.
+        const continuation = prefix.replace(/[-+*]|\d+[.)]/g, (marker) => " ".repeat(marker.length));
+        return block
+          .split("\n")
+          .map((codeLine, index) => {
+            const lead = index === 0 ? prefix : continuation;
+            return codeLine.length === 0 ? lead.replace(/[ \t]+$/, "") : `${lead}${codeLine}`;
+          })
+          .join("\n");
+      })
+      .join("\n");
   }
 
   function isRemovableWithin(contentNode, boundaryNode, state) {
@@ -573,7 +702,10 @@
       return "";
     }
     if (node.nodeType === TEXT_NODE) {
-      return normalizeText(node.nodeValue);
+      if (state.preserveWhitespace) {
+        return String(node.nodeValue || "").replace(NBSP_RE, " ").replace(/\r\n?/g, "\n");
+      }
+      return escapeMarkdownText(normalizeText(node.nodeValue), () => isAtLineStart(node));
     }
     if (node.nodeType !== ELEMENT_NODE) {
       return renderChildren(node, state);
@@ -581,26 +713,55 @@
     if (isRemovableNode(node, state)) {
       return "";
     }
-    if (isCodeLanguageLabel(node)) {
+    if (isCodeLanguageLabel(node) || isRedundantLanguageLabel(node)) {
       return "";
+    }
+    if (state.includeThinking && isThinkingNode(node) && hasSubstantiveContent(node)) {
+      state.renderStats.thinkingBlocks += 1;
+    }
+    if (!state.preserveWhitespace && isWhitespacePreserving(node)) {
+      return nodeToMarkdown(node, { ...state, preserveWhitespace: true });
     }
 
     const math = readMath(node, state);
     if (math) {
-      return math.tex ? formatMath(math.tex, math.display) : normalizeText(math.fallbackText || "");
+      return math.tex
+        ? formatMath(math.tex, math.display)
+        : escapeMarkdownText(normalizeText(math.fallbackText || ""), () => false);
     }
 
     const tag = node.localName || node.tagName.toLowerCase();
+    const className = String(node.className || "");
+    // Gemini renders each line of a user prompt as its own p.query-text-line,
+    // padded with one template space on each side; blank lines are <br>-only.
+    if (tag === "p" && /(^|\s)query-text-line(\s|$)/.test(className)) {
+      const line = renderChildren(node, { ...state, preserveWhitespace: true })
+        .replace(/\n/g, "")
+        .replace(/^ /, "")
+        .replace(/\s+$/, "");
+      return `${line}\n`;
+    }
     // Kimi renders prose paragraphs as <div class="paragraph"> instead of <p>;
     // treat them as blocks so consecutive paragraphs don't merge into one line.
-    if (tag === "div" && /(^|\s)paragraph(\s|$)/.test(String(node.className || ""))) {
-      return block(renderChildren(node, state));
+    if (tag === "div" && /(^|\s)paragraph(\s|$)/.test(className)) {
+      return renderParagraph(node, state);
+    }
+    if (matchesSelector(node, CLAUDE_ATTACHMENT_SELECTOR)) {
+      const name = cleanInline((queryOne(node, "h3") || node).textContent || "");
+      return `[Attachment: ${escapeLinkLabel(name || "file")}]\n\n`;
+    }
+    if (matchesSelector(node, CLAUDE_ARTIFACT_SELECTOR)) {
+      return renderClaudeArtifact(node);
     }
     switch (tag) {
       case "br":
-        return "\n";
+        if (state.preserveWhitespace) return "\n";
+        // A hard break; a bare newline would be a soft break that renderers join.
+        return state.inTable ? "<br>" : `${HARD_BREAK}\n`;
+      case "hr":
+        return "\n\n---\n\n";
       case "p":
-        return block(cleanInline(renderChildren(node, state)));
+        return renderParagraph(node, state);
       case "h1":
       case "h2":
       case "h3":
@@ -609,12 +770,12 @@
       case "h6":
         return renderHeading(node, state, Number(tag.slice(1)));
       case "pre":
-        return renderCodeBlock(node);
+        return renderCodeBlock(node, state);
       case "code-block":
         // Gemini wraps fenced code in a custom <code-block> element holding a
         // .code-block-decoration header (language label + copy/download buttons)
         // and a plain <code> body — render it as a fenced block, not inline code.
-        return renderCodeBlock(node);
+        return renderCodeBlock(node, state);
       case "generated-file":
         // Gemini attachment card for a file it generated. Not interactive chrome:
         // the filename is substantive, so keep a stable placeholder and drop only
@@ -627,7 +788,7 @@
       case "ol":
         return renderList(node, state, true);
       case "li":
-        return cleanListItem(renderChildren(node, state));
+        return cleanListItem(renderChildren(node, state), 2);
       case "blockquote":
         return renderBlockquote(node, state);
       case "a":
@@ -651,15 +812,184 @@
       case "em":
       case "i":
         return wrapInline("*", renderChildren(node, state));
+      case "del":
+      case "s":
+      case "strike":
+        return wrapInline("~~", renderChildren(node, state));
+      case "sup":
+      case "sub": {
+        // Markdown has no sub/superscript; the inline HTML tag is the portable form.
+        const inner = cleanInline(renderChildren(node, state));
+        return inner ? `<${tag}>${inner}</${tag}>` : "";
+      }
+      case "input":
+        // Task-list checkboxes; any other form control carries no content.
+        return attr(node, "type").toLowerCase() === "checkbox"
+          ? (node.checked || node.hasAttribute("checked") ? "[x] " : "[ ] ")
+          : "";
+      case "details":
+        return `${renderChildren(node, state).trim()}\n\n`;
+      case "summary": {
+        const summary = cleanInline(renderChildren(node, state));
+        return summary ? `**${summary}**\n\n` : "";
+      }
       default:
         return renderChildren(node, state);
     }
   }
 
+  // Concatenate child output, keeping block-level children on lines of their own
+  // and dropping the whitespace-only text nodes that source markup leaves between
+  // blocks (they would otherwise leak as stray indentation or merged lines).
   function renderChildren(node, state) {
-    return Array.from(node.childNodes || [])
-      .map((child) => nodeToMarkdown(child, state))
-      .join("");
+    let output = "";
+    let previousWasBlock = false;
+    for (const child of Array.from(node.childNodes || [])) {
+      if (child.nodeType === TEXT_NODE && isInterBlockWhitespace(child)) {
+        continue;
+      }
+      const markdown = nodeToMarkdown(child, state);
+      if (!markdown) {
+        continue;
+      }
+      const isBlock = child.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(child.localName);
+      if ((isBlock || previousWasBlock) && output && !output.endsWith("\n")) {
+        // A nested list directly after an item's inline text stays tight.
+        const isNestedList = node.localName === "li" && (child.localName === "ul" || child.localName === "ol");
+        output += state.preserveWhitespace || isNestedList ? "\n" : "\n\n";
+      }
+      output += markdown;
+      previousWasBlock = isBlock;
+    }
+    return output;
+  }
+
+  function renderParagraph(node, state) {
+    const text = renderChildren(node, state);
+    if (state.preserveWhitespace) {
+      // Keep interior newlines and indentation; only trim the block's edges.
+      const trimmed = text.replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/, "");
+      return trimmed ? `${trimmed}\n\n` : "";
+    }
+    return block(text);
+  }
+
+  function renderClaudeArtifact(node) {
+    const titleNode = queryOne(node, "[class*='leading-tight']");
+    const opener = queryOne(node, "button[aria-label]");
+    const title = cleanInline(
+      (titleNode && titleNode.textContent) ||
+        (opener ? attr(opener, "aria-label").replace(/^(?:View|Open)\s+/i, "") : ""),
+    );
+    const kindNode = titleNode && titleNode.nextElementSibling;
+    const kind = kindNode ? cleanInline(kindNode.textContent || "") : "";
+    return `[Artifact: ${escapeLinkLabel(title || "untitled")}${kind ? ` (${escapeLinkLabel(kind)})` : ""}]\n\n`;
+  }
+
+  // Whitespace-only text between blocks (or at the edges of a block) is
+  // insignificant in HTML layout; between inline siblings it is a real space.
+  function isInterBlockWhitespace(textNode) {
+    if (/\S/.test(textNode.nodeValue || "")) {
+      return false;
+    }
+    const isBlockSibling = (sibling) => sibling && sibling.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(sibling.localName);
+    const previous = adjacentContentSibling(textNode, "previousSibling");
+    const next = adjacentContentSibling(textNode, "nextSibling");
+    if (isBlockSibling(previous) || isBlockSibling(next)) {
+      return true;
+    }
+    const parent = textNode.parentNode;
+    const parentIsBlock = parent && parent.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(parent.localName);
+    return Boolean(parentIsBlock && (!previous || !next));
+  }
+
+  function adjacentContentSibling(node, direction) {
+    let sibling = node[direction];
+    while (sibling && sibling.nodeType !== ELEMENT_NODE && sibling.nodeType !== TEXT_NODE) {
+      sibling = sibling[direction];
+    }
+    return sibling;
+  }
+
+  // True when nothing but whitespace, comments, or a <br> precedes this text node
+  // within its block, i.e. its first character starts a Markdown line.
+  function isAtLineStart(node) {
+    let current = node;
+    while (current) {
+      let sibling = current.previousSibling;
+      while (sibling) {
+        if (sibling.nodeType === ELEMENT_NODE) {
+          if (sibling.localName === "br" || BLOCK_TAGS.has(sibling.localName)) {
+            return true;
+          }
+          if (/\S/.test(sibling.textContent || "")) {
+            return false;
+          }
+        } else if (sibling.nodeType === TEXT_NODE && /\S/.test(sibling.nodeValue || "")) {
+          return false;
+        }
+        sibling = sibling.previousSibling;
+      }
+      const parent = current.parentNode;
+      if (!parent || parent.nodeType !== ELEMENT_NODE) {
+        return true;
+      }
+      // Heading and table-cell text is always inline content of its own line
+      // construct, so list/heading markers there are literal already.
+      if (/^(?:h[1-6]|td|th)$/.test(parent.localName)) {
+        return false;
+      }
+      if (BLOCK_TAGS.has(parent.localName)) {
+        return true;
+      }
+      current = parent;
+    }
+    return true;
+  }
+
+  // Escape prose so literal characters in the page's rendered text do not turn
+  // into Markdown syntax or raw HTML. Kept deliberately minimal for readability:
+  // only characters that can start or delimit a construct are escaped.
+  function escapeMarkdownText(text, atLineStart) {
+    if (!text) {
+      return "";
+    }
+    let out = String(text)
+      // A backslash only escapes ASCII punctuation, so leave "C:\temp" readable;
+      // at the end of a text node it could combine with whatever is emitted next
+      // (a hard break, an emphasis marker), so escape it there too.
+      .replace(/\\(?=[!-/:-@[-`{-~]|$)/g, "\\\\")
+      .replace(/[`*$]/g, "\\$&")
+      .replace(/<(?=[A-Za-z/!?])/g, "\\<")
+      .replace(/&(?=#?[A-Za-z0-9]+;)/g, "\\&")
+      // [label](... / [label][ref] / [ref]: would form links.
+      .replace(/\[(?=[^\]]*\][([:])/g, "\\[");
+    // Intraword underscores (snake_case) never form emphasis.
+    out = out.replace(/_/g, (match, index, source) =>
+      /[A-Za-z0-9]/.test(source[index - 1] || "") && /[A-Za-z0-9]/.test(source[index + 1] || "") ? "_" : "\\_",
+    );
+    // Tildes only matter in pairs (GFM strikethrough).
+    if ((out.match(/~/g) || []).length >= 2) {
+      out = out.replace(/~/g, "\\~");
+    }
+    const lineStartPattern = /^(\s*)(?:#{1,6}(?=\s|$)|[-+](?=\s)|\d{1,9}[.)](?=\s)|>|=+\s*$|-{2,}\s*$|_{3,}\s*$)/;
+    if (lineStartPattern.test(out) && atLineStart()) {
+      out = out.replace(/^(\s*)(\d{1,9})([.)])/, "$1$2\\$3").replace(/^(\s*)([#+>=-])/, "$1\\$2");
+    }
+    return out;
+  }
+
+  function isWhitespacePreserving(node) {
+    const className = String(node.className || "");
+    if (/(?:^|\s)!?(?:[^\s:]+:)*!?whitespace-(?:pre|pre-wrap|pre-line|break-spaces)!?(?=\s|$)/.test(className)) {
+      return true;
+    }
+    const style = attr(node, "style");
+    return /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i.test(style);
+  }
+
+  function isThinkingNode(node) {
+    return THINKING_REMOVABLE_SELECTORS.some((selector) => matchesSelector(node, selector));
   }
 
   function readMath(node, state) {
@@ -683,7 +1013,8 @@
       return { tex, display };
     }
 
-    const fallbackText = cleanInline(node.textContent || "");
+    // KaTeX pads its HTML with zero-width struts; drop invisible format characters.
+    const fallbackText = cleanInline(String(node.textContent || "").replace(/\p{Cf}/gu, ""));
     if (fallbackText) {
       state.warnings.push(`${SOURCE_LESS_MATH_WARNING}: "${truncate(fallbackText, 80)}"`);
     }
@@ -740,10 +1071,12 @@
   }
 
   function renderHeading(node, state, level) {
-    return `${"#".repeat(level)} ${cleanInline(renderChildren(node, state))}\n\n`;
+    // An ATX heading is a single line.
+    const text = cleanInline(renderChildren(node, state).replace(/\u0002?\n+/g, " "));
+    return text ? `${"#".repeat(level)} ${text}\n\n` : "";
   }
 
-  function renderCodeBlock(node) {
+  function renderCodeBlock(node, state) {
     const code = queryOne(node, "code") || node;
     let language = detectCodeLanguage(code, node);
     let source = extractCodeText(code);
@@ -758,8 +1091,17 @@
         language = normalizeLanguageLabel(execMarker[1]) || "text";
       }
     }
+    if (state && state.inTable) {
+      // A fenced block cannot live inside a table row.
+      return renderInlineCode(source.replace(/\s*\n\s*/g, " "));
+    }
     const fence = createBacktickFence(source, 3);
-    return `\n${fence}${language}\n${source}\n${fence}\n\n`;
+    const fenced = `${fence}${language}\n${source}\n${fence}`;
+    if (!state || !state.codeBlocks) {
+      return `\n${fenced}\n\n`;
+    }
+    state.codeBlocks.push(fenced);
+    return `\n\n\u0000CODE${state.codeBlocks.length - 1}\u0000\n\n`;
   }
 
   function detectCodeLanguage(code, blockNode) {
@@ -1072,6 +1414,37 @@
     );
   }
 
+  // A code block's header label rendered as a plain sibling right before the
+  // block (e.g. <div>bash</div><pre>…). The fence already carries the language,
+  // so drop the label, but only when it names exactly that language.
+  function isRedundantLanguageLabel(node) {
+    // Prose elements are never toolbar labels ("<p>Python 3.12 required</p>").
+    if ((node.children && node.children.length > 0) || /^(?:p|h[1-6]|li|td|th|blockquote)$/.test(node.localName)) {
+      return false;
+    }
+    const text = cleanInline(node.textContent || "").toLowerCase();
+    const next = node.nextElementSibling;
+    if (!text || text.length > 24 || !next) {
+      return false;
+    }
+    const pre = next.localName === "pre" ? next : queryOne(next, "pre");
+    if (!pre || (pre !== next && !isFirstContentDescendant(next, pre))) {
+      return false;
+    }
+    const code = queryOne(pre, "code") || pre;
+    const language = firstNonEmpty(languageFromClass(code), languageFromClass(pre), normalizeLanguageLabel(attr(code, "data-language")));
+    // The whole label must be the language, not merely start with it.
+    return Boolean(language) && text === language;
+  }
+
+  // True when nothing with text precedes `target` inside `root`.
+  function isFirstContentDescendant(root, target) {
+    const text = String(root.textContent || "");
+    const targetText = String(target.textContent || "");
+    const index = text.indexOf(targetText);
+    return index >= 0 && text.slice(0, index).trim().length === 0;
+  }
+
   function readCodeLanguageLabel(node) {
     return normalizeLanguageLabel(firstNonEmpty(attr(node, "data-code-language"), node.textContent));
   }
@@ -1106,16 +1479,25 @@
 
   function renderList(node, state, ordered) {
     const items = directChildren(node).filter((child) => child.localName === "li");
+    // Lists split by an interleaved code block continue numbering via start=.
+    const start = ordered ? Number.parseInt(attr(node, "start"), 10) : NaN;
+    const first = Number.isFinite(start) && start >= 0 ? start : 1;
     const lines = items.map((item, index) => {
-      const marker = ordered ? `${index + 1}.` : "-";
-      return `${marker} ${cleanListItem(renderChildren(item, state))}`;
+      const marker = ordered ? `${first + index}.` : "-";
+      // Continuation lines must reach the item's content column ("1. " is 3
+      // wide, "10. " is 4), or nested blocks escape the item.
+      const content = cleanListItem(renderChildren(item, state), marker.length + 1).replace(/^\[([ x])\]\s+/, "[$1] ");
+      return `${marker} ${content}`;
     });
     return `${lines.join("\n")}\n\n`;
   }
 
-  function cleanListItem(markdown) {
+  function cleanListItem(markdown, indentWidth) {
+    const indent = " ".repeat(indentWidth);
     return cleanMessageMarkdown(markdown)
-      .replace(/\n/g, "\n  ")
+      .split("\n")
+      .map((line, index) => (index === 0 || line.length === 0 ? line : `${indent}${line}`))
+      .join("\n")
       .trim();
   }
 
@@ -1129,26 +1511,67 @@
   }
 
   function renderLink(node, state) {
-    const label = cleanInline(renderChildren(node, state)) || attr(node, "href");
-    const href = attr(node, "href");
-    if (!href) {
-      return label;
+    const href = resolveUrl(node, "href");
+    const rendered = cleanInline(renderChildren(node, state));
+    if (!href || /^javascript:/i.test(href)) {
+      return rendered;
     }
-    return `[${escapeLinkLabel(label)}](${href})`;
+    // An image inside a link is already valid Markdown; escaping its brackets
+    // would break it.
+    const label = !rendered
+      ? escapeLinkLabel(href)
+      : /^!\[/.test(rendered)
+        ? rendered
+        : escapeLinkLabel(rendered);
+    return `[${label}](${formatLinkDestination(href)})`;
   }
 
   function renderImage(node) {
-    const src = attr(node, "src") || attr(node, "data-src");
+    const src = resolveUrl(node, "src") || resolveUrl(node, "data-src");
     const alt = cleanInline(attr(node, "alt"));
     const title = cleanInline(attr(node, "title"));
-    if (!src) {
-      return alt ? `[image: ${escapeLinkLabel(alt)}]` : "";
+    // blob: URLs die with the page session, so a link to one is useless in an
+    // export; keep the alt text as a placeholder instead.
+    if (!src || /^blob:/i.test(src)) {
+      return alt ? `[image: ${escapeLinkLabel(alt)}]` : src ? "[image]" : "";
     }
     const safeAlt = escapeLinkLabel(alt || "image");
+    const destination = formatLinkDestination(src);
     if (title) {
-      return `![${safeAlt}](${src} "${title.replace(/"/g, '\\"')}")`;
+      return `![${safeAlt}](${destination} "${title.replace(/"/g, '\\"')}")`;
     }
-    return `![${safeAlt}](${src})`;
+    return `![${safeAlt}](${destination})`;
+  }
+
+  // Absolute URL for a link-ish attribute. Relative references (site-internal
+  // links, same-origin images) would not resolve once the Markdown leaves the page.
+  function resolveUrl(node, name) {
+    const raw = attr(node, name).trim();
+    if (!raw || /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(raw)) {
+      return raw;
+    }
+    const base = (node.ownerDocument && node.ownerDocument.baseURI) || "";
+    try {
+      return new URL(raw, base).href;
+    } catch (_error) {
+      return raw;
+    }
+  }
+
+  // Link destinations with spaces or unbalanced parentheses need <...> form.
+  function formatLinkDestination(url) {
+    const value = String(url || "");
+    let depth = 0;
+    let balanced = true;
+    for (const character of value) {
+      if (character === "(") depth += 1;
+      if (character === ")") depth -= 1;
+      if (depth < 0) balanced = false;
+    }
+    if (/[\s<>]/.test(value) || !balanced || depth !== 0) {
+      return `<${value.replace(/[<>]/g, (c) => encodeURIComponent(c)).replace(/ /g, "%20")}>`;
+    }
+    return value;
   }
 
   function renderFigure(node, state) {
@@ -1174,10 +1597,16 @@
   }
 
   function renderTable(node, state) {
+    const cellState = { ...state, inTable: true };
     const rows = queryAll(node, "tr")
       .map((row) => directChildren(row).filter((cell) => cell.localName === "th" || cell.localName === "td"))
       .filter((cells) => cells.length > 0)
-      .map((cells) => cells.map((cell) => escapeTableCell(cleanInline(renderChildren(cell, state)))));
+      .map((cells) =>
+        cells.map((cell) =>
+          // A row must stay on one line: join a cell's blocks with <br>.
+          escapeTableCell(cleanInline(renderChildren(cell, cellState)).replace(/[ \t]*\n+[ \t]*/g, "<br>")),
+        ),
+      );
 
     if (rows.length === 0) {
       return "";
@@ -1217,9 +1646,11 @@
       for (const message of round) {
         const turnHeading = renderAtxHeading(turnHeadingLevel, message.role);
         const detectedTurnHeadingLevel = readAtxHeadingLevel(turnHeading) || turnHeadingLevel;
-        const content = message.markdown
-          ? normalizeMarkdownHeadingLevels(message.markdown, detectedTurnHeadingLevel)
-          : "_(empty message)_";
+        const content = !message.markdown
+          ? "_(empty message)_"
+          : conversation.headingsNormalized
+            ? message.markdown
+            : normalizeMarkdownHeadingLevels(message.markdown, detectedTurnHeadingLevel);
         lines.push(turnHeading, "", content, "");
       }
     });
@@ -1306,16 +1737,42 @@
     }).join("\n");
   }
 
+  // Fences are recognised behind blockquote markers and at any indentation (list
+  // item content), not just at the top level: the only consumers are passes that
+  // must *not* touch fenced text, so over-protecting is the safe failure.
+  function splitContainerPrefix(line) {
+    const text = String(line || "");
+    const quotes = /^(?:[ \t]*>[ \t]?)*/.exec(text)[0];
+    const indent = /^[ \t]*/.exec(text.slice(quotes.length))[0];
+    return {
+      prefix: quotes + indent,
+      quoteDepth: (quotes.match(/>/g) || []).length,
+      indent: indent.length,
+      rest: text.slice(quotes.length + indent.length),
+    };
+  }
+
   function readFenceOpening(line) {
-    const match = String(line || "").match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    const { prefix, quoteDepth, indent, rest } = splitContainerPrefix(line);
+    const match = rest.match(/^(`{3,}|~{3,})(.*)$/);
     if (!match || (match[1][0] === "`" && match[2].includes("`"))) {
       return null;
     }
-    return { character: match[1][0], length: match[1].length };
+    return { character: match[1][0], length: match[1].length, prefix, quoteDepth, indent };
   }
 
+  // A closer only counts in the opener's own container: same blockquote depth
+  // and no deeper than the opener's indentation allows. A "> ```" line inside a
+  // top-level fence is code content, not a closer.
   function isFenceClosing(line, fence) {
-    const match = String(line || "").match(/^ {0,3}(`+|~+)[ \t]*$/);
+    const container = splitContainerPrefix(line);
+    if (
+      container.quoteDepth !== (fence.quoteDepth || 0) ||
+      container.indent > (fence.indent || 0) + 3
+    ) {
+      return false;
+    }
+    const match = container.rest.match(/^(`+|~+)[ \t]*$/);
     return Boolean(
       match &&
       match[1][0] === fence.character &&
@@ -1351,7 +1808,9 @@
 
   function createFilename(title, siteId, date = new Date(), template) {
     const timestamp = toTimestamp(date instanceof Date ? date : new Date(date));
-    const safeTitle = sanitizeFilenameSegment(title || "conversation").slice(0, 80) || "conversation";
+    const safeTitle =
+      sanitizeFilenameSegment(truncateCodePoints(sanitizeFilenameSegment(title || "conversation"), 80)) ||
+      "conversation";
     const safeSite = sanitizeFilenameSegment(siteId || "chat") || "chat";
     const tokens = { site: safeSite, title: safeTitle, timestamp };
     const candidate = String(template || DEFAULT_FILENAME_TEMPLATE).replace(
@@ -1477,9 +1936,13 @@
     } catch (_error) {
       overflowY = "";
     }
-    const isScrollableByLayout =
-      scrollHeight > clientHeight + 2 && /^(auto|scroll|overlay)$/.test(overflowY);
-    return hasScrollClass || isScrollableByLayout;
+    // A scroll class alone is not enough (responsive variants such as
+    // md:overflow-y-auto may not apply, and a wrapper can carry the class without
+    // overflowing): picking a container that cannot scroll leaves the real
+    // scroller untouched and a virtualized list only half captured.
+    const overflows = scrollHeight > clientHeight + 2;
+    const scrollableStyle = /^(auto|scroll|overlay)$/.test(overflowY);
+    return overflows && (hasScrollClass || scrollableStyle);
   }
 
   function cloneTurnForSnapshot(node) {
@@ -1528,65 +1991,162 @@
     }
 
     const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 220;
-    const maxPasses = Number.isFinite(options.maxPasses) ? options.maxPasses : 80;
     const stableSteps = Number.isFinite(options.stableSteps) ? options.stableSteps : 2;
+    // Time the top of the history must stay unchanged before scanning down. Sites
+    // such as Gemini only render the latest turns and prepend older ones after
+    // the list reaches the top, which takes far longer than one scroll delay.
+    const topSettleMs = Number.isFinite(options.topSettleMs) ? options.topSettleMs : 0;
+    const maxTopMs = Number.isFinite(options.maxTopMs) ? options.maxTopMs : 15000;
     const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
     const originalScrollTop = Number(scroller.scrollTop || 0);
 
-    const registry = new Map();
-    const nodeSignatures = new WeakMap();
-    let nextSeq = 0;
+    // Entries are matched to DOM nodes first and signatures second: two turns
+    // with identical text (a repeated "continue") are distinct while both are
+    // mounted, and only a turn whose previous node has left the DOM (a
+    // virtualized remount) may take over an existing entry with its signature.
+    const entries = new Set();
+    const bySignature = new Map();
+    const byNode = new WeakMap();
+    // Ordering has two layers. Every pass lists mounted turns in DOM order, and
+    // each adjacent pair is recorded as a hard "comes before" constraint. `order`
+    // is only the tie-breaker for turns no constraint relates (windows that never
+    // overlapped): new turns are inserted next to known neighbours, or first
+    // while loading history at the top and last while scanning down.
+    const order = [];
+    const successors = new Map();
+    const addPrecedence = (before, after) => {
+      if (before === after) return;
+      const set = successors.get(before) || new Set();
+      set.add(after);
+      successors.set(before, set);
+    };
     let revision = 0;
+    let turnCount = 0;
 
-    const capture = () => {
-      const turns = listConversationTurns(doc);
-      for (const turn of turns) {
-        if (!turn.signature) continue;
-        const node = turn.node;
-        if (!node || typeof node.cloneNode !== "function") continue;
+    const addToSignature = (entry) => {
+      const list = bySignature.get(entry.signature) || [];
+      list.push(entry);
+      bySignature.set(entry.signature, list);
+    };
+    const removeFromSignature = (entry) => {
+      const list = (bySignature.get(entry.signature) || []).filter((item) => item !== entry);
+      if (list.length > 0) {
+        bySignature.set(entry.signature, list);
+      } else {
+        bySignature.delete(entry.signature);
+      }
+    };
 
-        const previousSignature = nodeSignatures.get(node);
-        if (
-          previousSignature &&
-          previousSignature !== turn.signature &&
-          registry.has(previousSignature) &&
-          !registry.has(turn.signature)
-        ) {
-          const moved = registry.get(previousSignature);
-          registry.delete(previousSignature);
-          moved.signature = turn.signature;
-          registry.set(turn.signature, moved);
+    // The entry a turn resolves to without any text ambiguity: its own live node,
+    // or its stable id. Used to peek at the successor of a window-edge turn.
+    const unambiguousEntry = (turn) => {
+      if (!turn) return null;
+      const known = byNode.get(turn.node);
+      if (known && known.signature === turn.signature) return known;
+      if (!isTextSignature(turn.signature)) {
+        const list = bySignature.get(turn.signature);
+        return list && list.length > 0 ? list[0] : null;
+      }
+      return null;
+    };
+
+    // previousEntry = the already-resolved entry of the turn mounted immediately
+    // before this one in the current pass (null at the top edge of the window);
+    // nextTurn = the turn mounted immediately after it.
+    const resolveEntry = (turn, claimed, previousEntry, nextTurn) => {
+      const node = turn.node;
+      const known = byNode.get(node);
+      if (known && !claimed.has(known)) {
+        if (known.signature === turn.signature) {
+          return known;
         }
-        nodeSignatures.set(node, turn.signature);
-
-        const fingerprint = snapshotFingerprint(node);
-        const existing = registry.get(turn.signature);
-        if (existing && existing.fingerprint === fingerprint) {
-          continue;
+        // Same node, new signature. For text-derived signatures this is a
+        // message still streaming past its first 240 characters: follow it. An
+        // id/key change means the node was recycled for a different message,
+        // which must not overwrite the one it showed before.
+        if (isTextSignature(known.signature) && isTextSignature(turn.signature)) {
+          removeFromSignature(known);
+          known.signature = turn.signature;
+          addToSignature(known);
+          return known;
         }
+      }
+      const candidates = (bySignature.get(turn.signature) || []).filter((entry) => !claimed.has(entry));
+      // Equal text does not prove identity, and neither does a neighbour with
+      // equal text. A detached entry is only taken over when the turn mounted
+      // right before this one has been resolved to the very entry recorded as
+      // its predecessor — a remount of the same turn in the same place.
+      // Otherwise keep a separate occurrence: a duplicate is a smaller failure
+      // than silently merging two real messages.
+      // When both this turn and the candidate have an observed predecessor, those
+      // must be the same entry (a mismatch is proof of a different message).
+      // When either side's predecessor is unknown (a window edge, or history
+      // prepended above a turn first seen at the top), an unambiguously resolved
+      // successor — a retained live node or a stable id — decides instead.
+      const nextEntry = unambiguousEntry(nextTurn);
+      const provenSame = (entry) => {
+        if (entry.previousEntry != null && previousEntry != null) {
+          return entry.previousEntry === previousEntry;
+        }
+        return nextEntry != null && entry.nextEntry === nextEntry;
+      };
+      const reusable = isTextSignature(turn.signature)
+        ? candidates.find((entry) => (!entry.node || !entry.node.isConnected) && provenSame(entry))
+        : candidates[0];
+      if (reusable) {
+        return reusable;
+      }
+      const entry = {
+        signature: turn.signature,
+        role: turn.role,
+        clone: null,
+        fingerprint: null,
+        node: null,
+        previousEntry: null,
+        nextEntry: null,
+      };
+      entries.add(entry);
+      addToSignature(entry);
+      return entry;
+    };
 
+    const capture = (direction = "down") => {
+      const turns = listConversationTurns(doc).filter(
+        (turn) => turn.signature && turn.node && typeof turn.node.cloneNode === "function",
+      );
+      turnCount = turns.length;
+      const claimed = new Set();
+      const passEntries = [];
+      turns.forEach((turn, index) => {
+        const previousEntry = passEntries.length > 0 ? passEntries[passEntries.length - 1] : null;
+        const entry = resolveEntry(turn, claimed, previousEntry, turns[index + 1]);
+        claimed.add(entry);
+        entry.node = turn.node;
+        // Keep the last known neighbours; a window edge (null) proves nothing.
+        if (previousEntry) {
+          entry.previousEntry = previousEntry;
+          previousEntry.nextEntry = entry;
+          addPrecedence(previousEntry, entry);
+        }
+        byNode.set(turn.node, entry);
+        passEntries.push(entry);
+
+        const fingerprint = snapshotFingerprint(turn.node);
+        if (entry.clone && entry.fingerprint === fingerprint) {
+          return;
+        }
         let clone;
         try {
-          clone = cloneTurnForSnapshot(node);
+          clone = cloneTurnForSnapshot(turn.node);
         } catch (_error) {
-          continue;
+          return;
         }
-
-        if (existing) {
-          existing.clone = clone;
-          existing.role = turn.role || existing.role;
-          existing.fingerprint = fingerprint;
-        } else {
-          registry.set(turn.signature, {
-            signature: turn.signature,
-            role: turn.role,
-            clone,
-            fingerprint,
-            seq: nextSeq++,
-          });
-        }
+        entry.clone = clone;
+        entry.role = turn.role || entry.role;
+        entry.fingerprint = fingerprint;
         revision += 1;
-      }
+      });
+      placeInOrder(order, passEntries, direction);
     };
 
     const report = (passes, phase) => {
@@ -1594,7 +2154,7 @@
       try {
         onProgress({
           passes,
-          snapshotCount: registry.size,
+          snapshotCount: entries.size,
           scrollHeight: Number(scroller.scrollHeight || 0),
           phase,
         });
@@ -1603,34 +2163,80 @@
       }
     };
 
-    scrollTo(win, scroller, 0);
+    const viewport = () => Number(scroller.clientHeight) || Number(win.innerHeight) || 800;
+    const step = () => Math.max(120, Math.floor(viewport() * 0.85));
+    const isAtBottom = () =>
+      Number(scroller.scrollTop || 0) + viewport() >= Number(scroller.scrollHeight || 0) - 2;
+
     try {
+      scrollTo(win, scroller, 0);
       await delay(delayMs);
       capture();
       report(0, "start");
 
+      // Keep re-requesting the top until the history stops growing for
+      // topSettleMs (a scroll-anchored prepend moves scrollTop away from 0).
+      let historySettled = true;
+      if (topSettleMs > 0) {
+        const pollMs = Math.max(50, Math.min(delayMs || 250, 250));
+        let settledFor = 0;
+        let lastSignature = `${turnCount}:${scroller.scrollHeight}`;
+        for (let waited = 0; waited < maxTopMs && settledFor < topSettleMs; waited += pollMs) {
+          if (Number(scroller.scrollTop || 0) > 2) {
+            scrollTo(win, scroller, 0);
+          }
+          await delay(pollMs);
+          // Anything new up here is older history: without a mounted neighbour
+          // to anchor it, it belongs before everything captured so far.
+          capture("up");
+          const current = `${turnCount}:${scroller.scrollHeight}`;
+          const loading = hasHistoryLoader(doc, scroller);
+          if (current !== lastSignature || loading || Number(scroller.scrollTop || 0) > 2) {
+            settledFor = 0;
+            lastSignature = current;
+            report(0, "history");
+          } else {
+            settledFor += pollMs;
+          }
+        }
+        // Timing out while history is still loading must not look complete.
+        historySettled = settledFor >= topSettleMs;
+        scrollTo(win, scroller, 0);
+        await delay(delayMs);
+        capture("up");
+      }
+
+      // The pass budget scales with the page instead of a fixed count, so a long
+      // conversation is scanned to the end rather than flagged as truncated.
+      const explicitMax = Number.isFinite(options.maxPasses) ? options.maxPasses : null;
+      const budgetFor = () =>
+        explicitMax != null
+          ? explicitMax
+          : Math.max(80, Math.ceil(Number(scroller.scrollHeight || 0) / step()) * 2 + 20);
+
       let lastHeight = Number(scroller.scrollHeight || 0);
       let stable = 0;
       let passes = 0;
-      let lastSize = registry.size;
+      let lastSize = entries.size;
       let lastRevision = revision;
-      const viewport = () => Number(scroller.clientHeight) || Number(win.innerHeight) || 800;
+      let reachedBottom = false;
 
-      for (; passes < maxPasses && stable < stableSteps;) {
+      while (passes < budgetFor() && stable < stableSteps) {
         passes += 1;
         const currentTop = Number(scroller.scrollTop || 0);
         const totalHeight = Number(scroller.scrollHeight || 0);
-        const step = Math.max(120, Math.floor(viewport() * 0.85));
-        const nextTop = Math.min(currentTop + step, totalHeight);
-        scrollTo(win, scroller, nextTop);
-        await delay(delayMs);
+        scrollTo(win, scroller, Math.min(currentTop + step(), totalHeight));
+        // Most passes over a fully rendered page change nothing; wait only until
+        // the DOM goes quiet (a virtualized list mounting rows keeps it busy).
+        await waitForQuietDom(doc, win, delayMs);
         capture();
         report(passes, "scroll");
 
         const heightChanged = Number(scroller.scrollHeight || 0) !== lastHeight;
-        const grew = registry.size > lastSize;
+        const grew = entries.size > lastSize;
         const contentChanged = revision > lastRevision;
-        const atBottom = Number(scroller.scrollTop || 0) + viewport() >= Number(scroller.scrollHeight || 0) - 2;
+        const atBottom = isAtBottom();
+        reachedBottom = reachedBottom || atBottom;
 
         if (!heightChanged && !grew && !contentChanged && atBottom) {
           stable += 1;
@@ -1639,20 +2245,20 @@
         }
 
         lastHeight = Number(scroller.scrollHeight || 0);
-        lastSize = registry.size;
+        lastSize = entries.size;
         lastRevision = revision;
-
-        if (atBottom && stable >= stableSteps) {
-          break;
-        }
       }
 
+      // The final jump does not count as reaching the bottom: on a virtualized
+      // list it skips every turn between the last pass and the end.
       scrollTo(win, scroller, Number(scroller.scrollHeight || 0));
       await delay(delayMs);
       capture();
       report(passes, "finalize");
 
-      const snapshots = Array.from(registry.values()).sort((a, b) => a.seq - b.seq);
+      const snapshots = orderByPrecedence(order, successors)
+        .filter((entry) => entry.clone)
+        .map((entry, seq) => ({ signature: entry.signature, role: entry.role, clone: entry.clone, fingerprint: entry.fingerprint, seq }));
 
       const stats = {
         didScroll: true,
@@ -1661,9 +2267,14 @@
         passes,
         stablePasses: stable,
         snapshotCount: snapshots.length,
-        // True when the pass cap stopped the scan before the bottom stabilized —
-        // the caller should warn the user that messages may be missing.
-        truncated: stable < stableSteps,
+        // True only when the scan stopped before it ever reached the bottom —
+        // the caller should warn the user that messages may be missing. Content
+        // still changing at the bottom (a streaming reply) is reported
+        // separately by the caller, not as truncation.
+        truncated: !reachedBottom,
+        settled: stable >= stableSteps,
+        // Older history was still loading when the top-of-list wait timed out.
+        historyIncomplete: !historySettled,
       };
 
       return { snapshots, stats };
@@ -1673,6 +2284,176 @@
         scrollTo(win, scroller, originalScrollTop);
       }
     }
+  }
+
+  function isTextSignature(signature) {
+    return /:t:/.test(String(signature || ""));
+  }
+
+  // Topological order over every observed "A was mounted right before B"
+  // constraint, breaking ties (and, should the DOM ever contradict itself, a
+  // cycle) by the insertion-order heuristic.
+  // Kahn's algorithm with a rank-keyed min-heap: O((n + e) log n), so very long
+  // conversations do not stall the page when the export finalizes.
+  function orderByPrecedence(order, successors) {
+    const rank = new Map(order.map((entry, index) => [entry, index]));
+    const indegree = new Map(order.map((entry) => [entry, 0]));
+    for (const [, set] of successors) {
+      for (const after of set) {
+        if (indegree.has(after)) indegree.set(after, indegree.get(after) + 1);
+      }
+    }
+    const heap = createRankHeap(rank);
+    for (const entry of order) {
+      if (indegree.get(entry) === 0) heap.push(entry);
+    }
+    const done = new Set();
+    const result = [];
+    let cursor = 0; // lowest-rank entry not yet emitted (cycle fallback)
+    while (result.length < order.length) {
+      let next = heap.pop();
+      if (next === undefined) {
+        // Contradictory evidence formed a cycle: fall back to the heuristic.
+        while (done.has(order[cursor])) cursor += 1;
+        next = order[cursor];
+      }
+      if (done.has(next)) continue;
+      done.add(next);
+      result.push(next);
+      for (const after of successors.get(next) || []) {
+        if (done.has(after) || !indegree.has(after)) continue;
+        const remainingIn = indegree.get(after) - 1;
+        indegree.set(after, remainingIn);
+        if (remainingIn === 0) heap.push(after);
+      }
+    }
+    return result;
+  }
+
+  function createRankHeap(rank) {
+    const items = [];
+    const less = (a, b) => rank.get(items[a]) < rank.get(items[b]);
+    const swap = (a, b) => {
+      const held = items[a];
+      items[a] = items[b];
+      items[b] = held;
+    };
+    return {
+      push(item) {
+        items.push(item);
+        let index = items.length - 1;
+        while (index > 0) {
+          const parent = (index - 1) >> 1;
+          if (!less(index, parent)) break;
+          swap(index, parent);
+          index = parent;
+        }
+      },
+      pop() {
+        if (items.length === 0) return undefined;
+        const top = items[0];
+        const last = items.pop();
+        if (items.length > 0) {
+          items[0] = last;
+          let index = 0;
+          for (;;) {
+            const left = index * 2 + 1;
+            const right = left + 1;
+            let smallest = index;
+            if (left < items.length && less(left, smallest)) smallest = left;
+            if (right < items.length && less(right, smallest)) smallest = right;
+            if (smallest === index) break;
+            swap(index, smallest);
+            index = smallest;
+          }
+        }
+        return top;
+      },
+    };
+  }
+
+  // Insert entries first seen in this pass next to their known neighbours from
+  // the same pass (the pass lists turns in DOM order). A window that shares no
+  // turn with anything known goes to the end while scanning down and to the
+  // front while loading history at the top. This is only the tie-breaker; the
+  // observed adjacencies (orderByPrecedence) decide wherever they apply.
+  function placeInOrder(order, passEntries, direction = "down") {
+    const known = new Set(order);
+    let anchor = null;
+    passEntries.forEach((entry, index) => {
+      if (known.has(entry)) {
+        anchor = entry;
+        return;
+      }
+      let insertAt;
+      if (anchor) {
+        insertAt = order.indexOf(anchor) + 1;
+      } else {
+        const following = passEntries.slice(index + 1).find((candidate) => known.has(candidate));
+        insertAt = following ? order.indexOf(following) : direction === "up" ? 0 : order.length;
+      }
+      order.splice(insertAt, 0, entry);
+      known.add(entry);
+      anchor = entry;
+    });
+  }
+
+  // Resolve once no DOM mutation has happened for quietMs, or after maxMs at the
+  // latest. Falls back to a plain delay where MutationObserver is unavailable.
+  function waitForQuietDom(doc, win, maxMs, quietMs = 120) {
+    const Observer = win && win.MutationObserver;
+    const target = doc && (doc.body || doc.documentElement);
+    if (maxMs <= quietMs || typeof Observer !== "function" || !target) {
+      return delay(maxMs);
+    }
+    return new Promise((resolve) => {
+      let quietTimer = null;
+      let maxTimer = null;
+      let observer = null;
+      const finish = () => {
+        clearTimeout(quietTimer);
+        clearTimeout(maxTimer);
+        if (observer) observer.disconnect();
+        resolve();
+      };
+      try {
+        observer = new Observer(() => {
+          clearTimeout(quietTimer);
+          quietTimer = setTimeout(finish, quietMs);
+        });
+        observer.observe(target, { childList: true, subtree: true, characterData: true });
+      } catch (_error) {
+        observer = null;
+      }
+      quietTimer = setTimeout(finish, quietMs);
+      maxTimer = setTimeout(finish, maxMs);
+    });
+  }
+
+  // A progress indicator above the first mounted turn is the history loader.
+  // Indicators elsewhere (a streaming reply at the bottom, a sidebar) must not
+  // hold the top-of-list wait open.
+  // Only visible indicators inside the conversation's own scroller count; for a
+  // page-level scroller, only those inside the turn list's container (a header
+  // loading bar must not stall every export).
+  function hasHistoryLoader(doc, scroller) {
+    const firstTurn = listConversationTurns(doc).find((turn) => turn && turn.node);
+    const isPageScroller =
+      !scroller || scroller === doc.scrollingElement || scroller === doc.documentElement || scroller === doc.body;
+    // For a page-level scroller, search the conversation's main region (loaders
+    // often sit in a wrapper above the row list), which still excludes headers.
+    const mainRegion = firstTurn ? closestWithin(firstTurn.node, "main, [role='main']", null) : null;
+    const root = !isPageScroller && typeof scroller.querySelectorAll === "function"
+      ? scroller
+      : mainRegion || (firstTurn && firstTurn.node.parentElement) || null;
+    if (!root) {
+      return false;
+    }
+    return queryAll(root, "[role='progressbar'], mat-progress-spinner, mat-spinner").some(
+      (indicator) =>
+        (!firstTurn || compareNodePosition(indicator, firstTurn.node) < 0) &&
+        !(indicator.hidden || attr(indicator, "aria-hidden") === "true"),
+    );
   }
 
   function scrollTo(win, scroller, top) {
@@ -1791,8 +2572,13 @@
     return unique;
   }
 
+  // Text, math source, or an image (an image-only segment is still content).
   function hasSubstantiveContent(node) {
-    return cleanInline(node && node.textContent).length > 0 || queryAll(node, "[data-latex], [data-tex], annotation[encoding*='tex']").length > 0;
+    return (
+      cleanInline(node && node.textContent).length > 0 ||
+      matchesSelector(node, "img") ||
+      queryAll(node, "[data-latex], [data-tex], [data-math], annotation[encoding*='tex'], img").length > 0
+    );
   }
 
   function dedupeContained(nodes) {
@@ -1819,6 +2605,21 @@
       }
     }
     return unique;
+  }
+
+  // Nearest ancestor-or-self matching selector, not looking past boundary.
+  function closestWithin(node, selector, boundary) {
+    let current = node;
+    while (current && current.nodeType === ELEMENT_NODE) {
+      if (matchesSelector(current, selector)) {
+        return current;
+      }
+      if (current === boundary) {
+        return null;
+      }
+      current = current.parentElement;
+    }
+    return null;
   }
 
   function contains(parent, child) {
@@ -1880,21 +2681,13 @@
 
   // Message cleanup is line-aware so prose whitespace normalization never rewrites
   // fenced code, collides with user text, or removes meaningful code blank lines.
+  // Rendered code is opaque (placeholders) at this point; the fence tracking only
+  // protects fences typed verbatim in user text. Inter-block whitespace no longer
+  // leaks indentation (renderChildren drops it), so leading spaces are kept: in
+  // verbatim user text they are content.
   function cleanMessageMarkdown(markdown) {
-    const whitespaceCleaned = mapMarkdownOutsideFences(markdown, (line) =>
-      stripLeadingSpaceBeforeHeading(line).replace(/[ \t]+$/g, ""),
-    );
-    return collapseBlankLinesOutsideFences(whitespaceCleaned).trim();
-  }
-
-  // Insignificant whitespace text nodes between block elements leak into
-  // renderChildren output as leading spaces on the following block's line. For an
-  // ATX heading that indentation is never meaningful, and once it accumulates past
-  // three spaces (deeply nested source markup) Markdown would demote the heading to
-  // an indented code block. Strip it — but only when a bare heading marker follows,
-  // so blockquote (`>`) and list (`-`, `1.`) prefixes keep their structural indent.
-  function stripLeadingSpaceBeforeHeading(line) {
-    return line.replace(/^[ \t]+(#{1,6}(?:[ \t]|$))/, "$1");
+    const whitespaceCleaned = mapMarkdownOutsideFences(markdown, (line) => line.replace(/[ \t]+$/g, ""));
+    return collapseBlankLinesOutsideFences(whitespaceCleaned).replace(/^\n+|\s+$/g, "");
   }
 
   function collapseBlankLinesOutsideFences(markdown) {
@@ -1937,13 +2730,25 @@
   }
 
   function block(value) {
-    const cleaned = cleanInline(value);
+    // A hard break at either edge of a block would render as a literal "\".
+    const cleaned = cleanInline(value)
+      .replace(/^(?:\u0002\s*)+/, "")
+      .replace(/(?:\s*\u0002)+$/, "")
+      .trim();
     return cleaned ? `${cleaned}\n\n` : "";
   }
 
+  // Emphasis markers must hug their content, so move any edge whitespace outside
+  // them instead of dropping it ("<b>note: </b>text" -> "**note:** text").
   function wrapInline(marker, value) {
-    const cleaned = cleanInline(value);
-    return cleaned ? `${marker}${cleaned}${marker}` : "";
+    const raw = String(value || "");
+    const cleaned = cleanInline(raw);
+    if (!cleaned) {
+      return /\s/.test(raw) ? " " : "";
+    }
+    const lead = /^\s/.test(raw) ? " " : "";
+    const trail = /\s$/.test(raw) ? " " : "";
+    return `${lead}${marker}${cleaned}${marker}${trail}`;
   }
 
   function normalizeTex(value) {
@@ -1964,8 +2769,16 @@
     return String(value);
   }
 
+  // Strip only the page's own trailing site suffix (" - Claude", " | Kimi AI 官网"):
+  // the last separator, followed by a site name and no further separators, so a
+  // title that merely mentions a site name keeps its text.
   function cleanTitle(title) {
-    return cleanInline(title).replace(/\s+[-–—|]\s+(ChatGPT|Claude|Kimi|DeepSeek|Google Gemini|Gemini).*$/i, "") || "Conversation";
+    return (
+      cleanInline(title).replace(
+        /\s+[-–—|]\s+(?:ChatGPT|Claude|Kimi|DeepSeek|Google Gemini|Gemini)\b[^-–—|]*$/i,
+        "",
+      ) || "Conversation"
+    );
   }
 
   function titleCase(value) {
@@ -1974,16 +2787,28 @@
       .replace(/\b\w/g, (letter) => letter.toUpperCase());
   }
 
+  // Chrome rejects the whole download ("Invalid filename") unless every path
+  // segment passes net::IsSafePortableRelativePath: no control (Cc) or format
+  // (Cf: ZWJ in emoji sequences, ZWSP, bidi marks, soft hyphen) characters, no
+  // noncharacters or lone surrogates, no reserved ASCII, nothing starting or
+  // ending with whitespace, "." or "~", and no Windows reserved device names.
   function sanitizeFilenameSegment(value) {
     const collapsed = String(value || "")
       .replace(NBSP_RE, " ")
-      .replace(CTRL_RE, " ")
-      .replace(/[<>:"/\\|?*]+/g, " ")
+      // Format characters are invisible, so drop them rather than leave a gap.
+      .replace(/\p{Cf}+/gu, "")
+      .replace(/[\p{Cc}\p{Cs}\p{Noncharacter_Code_Point}]+/gu, " ")
+      .replace(/[<>:"/\\|?*~]+/g, " ")
       .trim()
       .replace(/\s+/g, "-")
       .replace(/-+/g, "-")
       .replace(/^[-.]+|[-.]+$/g, "");
-    return collapsed;
+    return collapsed.replace(/^(con|prn|aux|nul|clock\$|com[0-9¹²³]|lpt[0-9¹²³])(?=\.|$)/i, "$1_");
+  }
+
+  // Truncate by code point so an emoji's surrogate pair is never split.
+  function truncateCodePoints(value, limit) {
+    return Array.from(String(value || "")).slice(0, limit).join("");
   }
 
   function toTimestamp(date) {
@@ -1992,7 +2817,8 @@
   }
 
   function escapeLinkLabel(label) {
-    return String(label || "").replace(/([\[\]])/g, "\\$1");
+    // Skip brackets that text escaping already handled.
+    return String(label || "").replace(/(?<!\\)[[\]]/g, "\\$&");
   }
 
   function escapeTableCell(value) {
@@ -2020,5 +2846,8 @@
     extractConversation,
     listConversationTurns,
     serializeMarkdown,
+    // Not part of the extension contract; exposed so tests can exercise pure
+    // helpers at scales that would be impractical through a DOM.
+    __internals: { orderByPrecedence },
   };
 });

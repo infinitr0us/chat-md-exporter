@@ -35,3 +35,6 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Build distributable (dist/ folder + zip)
+        run: npm run package

@@ -8,9 +8,12 @@
 //
 // Chrome has a quirk where the `filename` option to chrome.downloads.download is
 // sometimes ignored (falling back to the localized default "Download.md" /
-// "下载.md" / etc.). To guarantee our filename wins, we ALSO register an
-// onDeterminingFilename listener and look up the expected filename by URL when
-// Chrome asks.
+// "下载.md" / etc.). To guarantee our filename wins, we ALSO answer
+// onDeterminingFilename for our own blob URLs. The listener is registered only
+// while one of our downloads is pending: a permanently registered listener joins
+// Chrome's filename arbitration for every download in the browser, which
+// conflicts with download managers such as IDM
+// (updates/2026-09-20-idm-download-warning-investigation.md).
 
 const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js"];
 const CONTENT_FILE = "src/content-script.js";
@@ -20,12 +23,13 @@ const SESSION_DOWNLOADS_KEY = "activeDownloads";
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 3;
+const EXPECTED_CORE_VERSION = 4;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
 const activeExports = new Set();
 let creatingOffscreenDocument = null;
+let filenameListenerRegistered = false;
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.kind !== "start-export") {
@@ -42,15 +46,34 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+// The listener stays registered until our download reaches a terminal state
+// (cleanupDownload), never removed from inside this callback: removing it
+// before Chrome processes the suggestion drops this extension's pending
+// determiner, and the suggestion can then be discarded.
+function onDeterminingFilename(downloadItem, suggest) {
   const filename = pendingFilenames.get(downloadItem.url);
   if (filename) {
-    pendingFilenames.delete(downloadItem.url);
     suggest({ filename, conflictAction: "uniquify" });
   } else {
     suggest();
   }
-});
+}
+
+function rememberPendingFilename(url, filename) {
+  pendingFilenames.set(url, filename);
+  if (!filenameListenerRegistered) {
+    chrome.downloads.onDeterminingFilename.addListener(onDeterminingFilename);
+    filenameListenerRegistered = true;
+  }
+}
+
+function forgetPendingFilename(url) {
+  pendingFilenames.delete(url);
+  if (pendingFilenames.size === 0 && filenameListenerRegistered) {
+    chrome.downloads.onDeterminingFilename.removeListener(onDeterminingFilename);
+    filenameListenerRegistered = false;
+  }
+}
 
 // Once a download reaches a terminal state, drop our bookkeeping and revoke the
 // blob URL so neither the bookkeeping nor the object URL leaks.
@@ -139,29 +162,47 @@ async function downloadMarkdown({ markdown, filename, saveAs }) {
   }
 
   const url = await createBlobUrl(markdown);
-  pendingFilenames.set(url, filename);
 
   let downloadId;
   try {
-    downloadId = await chrome.downloads.download({
-      url,
-      filename,
-      saveAs: saveAs !== false,
-      conflictAction: "uniquify",
-    });
+    try {
+      downloadId = await startDownload(url, filename, saveAs);
+    } catch (error) {
+      // Chrome rejects names that fail its portability rules. The core sanitizes
+      // for those, but a rule we missed must not cost the user the export.
+      if (!/invalid filename/i.test(String(error && error.message))) {
+        throw error;
+      }
+      downloadId = await startDownload(url, fallbackFilename(), saveAs);
+    }
   } catch (error) {
-    pendingFilenames.delete(url);
+    forgetPendingFilename(url);
     await revokeBlobUrl(url);
     throw error;
   }
   if (typeof downloadId !== "number") {
-    pendingFilenames.delete(url);
+    forgetPendingFilename(url);
     await revokeBlobUrl(url);
     throw new Error("Chrome did not start the download.");
   }
 
   await rememberDownload(downloadId, url);
   return { downloadId, byteLength: new TextEncoder().encode(markdown).length };
+}
+
+function startDownload(url, filename, saveAs) {
+  rememberPendingFilename(url, filename);
+  return chrome.downloads.download({
+    url,
+    filename,
+    saveAs: saveAs !== false,
+    conflictAction: "uniquify",
+  });
+}
+
+function fallbackFilename() {
+  const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  return `chat-export-${timestamp}.md`;
 }
 
 // downloadId -> blob URL lives both in memory (fast path) and in
@@ -198,7 +239,7 @@ async function cleanupDownload(downloadId) {
   if (!url) {
     return;
   }
-  pendingFilenames.delete(url);
+  forgetPendingFilename(url);
   await revokeBlobUrl(url);
 }
 
