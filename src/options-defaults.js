@@ -13,6 +13,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function createOptionDefaults() {
   const DEFAULTS = {
     includeThinking: false,
+    boldTurnLabels: false,
     filenameTemplate: "{site}-{title}-{timestamp}.md",
     saveAs: true,
   };

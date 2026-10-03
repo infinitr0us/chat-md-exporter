@@ -2,7 +2,7 @@
   // Bump CONTENT_VERSION whenever the popup→content-script contract changes
   // (return value, options shape, etc.) so a stale copy left in a previously
   // opened ChatGPT/Claude tab is replaced on the next export.
-  const CONTENT_VERSION = 5;
+  const CONTENT_VERSION = 6;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list
   // reaches the top; the others load everything up front but get a short grace
@@ -56,6 +56,7 @@
         snapshots: collected.snapshots,
         captureStats: collected.stats,
         includeThinking: options.includeThinking,
+        boldTurnLabels: options.boldTurnLabels,
       });
       const markdown = core.serializeMarkdown(conversation, {
         exportedAt: exportedAt.toISOString(),

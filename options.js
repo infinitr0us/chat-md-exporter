@@ -1,6 +1,7 @@
 const DEFAULTS = window.ChatMarkdownExporterDefaults;
 
 const includeThinking = document.getElementById("opt-include-thinking");
+const boldTurnLabels = document.getElementById("opt-bold-turn-labels");
 const filenameTemplate = document.getElementById("opt-filename-template");
 const saveAs = document.getElementById("opt-save-as");
 const savedLabel = document.getElementById("saved");
@@ -22,6 +23,7 @@ async function load() {
 
 function apply(values) {
   includeThinking.checked = !!values.includeThinking;
+  boldTurnLabels.checked = !!values.boldTurnLabels;
   filenameTemplate.value = values.filenameTemplate || DEFAULTS.filenameTemplate;
   saveAs.checked = values.saveAs !== false;
   updatePreview();
@@ -44,6 +46,7 @@ async function save() {
   const template = filenameTemplate.value.trim() || DEFAULTS.filenameTemplate;
   await chrome.storage.sync.set({
     includeThinking: includeThinking.checked,
+    boldTurnLabels: boldTurnLabels.checked,
     filenameTemplate: template,
     saveAs: saveAs.checked,
   });

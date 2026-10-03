@@ -1,5 +1,8 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require("./dom-helpers.js");
 
 const { DEFAULTS, loadOptions } = require("../src/options-defaults.js");
 
@@ -42,8 +45,9 @@ async function withChrome(chrome, run) {
 }
 
 test("option defaults expose the shape the options page and content script consume", () => {
-  assert.deepEqual(Object.keys(DEFAULTS).sort(), ["filenameTemplate", "includeThinking", "saveAs"]);
+  assert.deepEqual(Object.keys(DEFAULTS).sort(), ["boldTurnLabels", "filenameTemplate", "includeThinking", "saveAs"]);
   assert.equal(DEFAULTS.includeThinking, false);
+  assert.equal(DEFAULTS.boldTurnLabels, false);
   assert.equal(DEFAULTS.saveAs, true);
   assert.equal(DEFAULTS.filenameTemplate, "{site}-{title}-{timestamp}.md");
 });
@@ -63,7 +67,7 @@ test("loadOptions migrates pre-0.3 local settings into sync storage", async () =
   const chrome = fakeChromeStorage({ local });
   const options = await withChrome(chrome, () => loadOptions());
 
-  assert.deepEqual(options, { includeThinking: true, filenameTemplate: "{title}.md", saveAs: false });
+  assert.deepEqual(options, { includeThinking: true, boldTurnLabels: false, filenameTemplate: "{title}.md", saveAs: false });
   assert.deepEqual(
     chrome.storage.sync._data,
     { includeThinking: true, filenameTemplate: "{title}.md", saveAs: false },
@@ -98,3 +102,29 @@ test("loadOptions falls back to defaults when storage is unavailable", async () 
   const options = await withChrome(chrome, () => loadOptions());
   assert.deepEqual(options, DEFAULTS);
 });
+
+for (const stored of [undefined, false, true]) {
+  test(`options page loads, saves, and resets bold labels from ${stored}`, async (t) => {
+    const dom = new JSDOM(fs.readFileSync(path.join(__dirname, "..", "options.html"), "utf8"), { runScripts: "outside-only" });
+    t.after(() => dom.window.close());
+    const chrome = fakeChromeStorage({ sync: stored === undefined ? {} : { boldTurnLabels: stored } });
+    dom.window.chrome = chrome;
+    dom.window.ChatMarkdownExporter = require("../src/exporter-core.js");
+    for (const file of ["src/options-defaults.js", "options.js"]) {
+      dom.window.eval(fs.readFileSync(path.join(__dirname, "..", file), "utf8"));
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    const document = dom.window.document;
+    const checkbox = document.getElementById("opt-bold-turn-labels");
+    assert.equal(checkbox.checked, !!stored);
+    checkbox.checked = !checkbox.checked;
+    document.getElementById("save").click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(chrome.storage.sync._data.boldTurnLabels, !stored);
+    assert.equal(document.getElementById("saved").textContent, "Saved.");
+    document.getElementById("reset").click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(checkbox.checked, false);
+    assert.deepEqual(chrome.storage.sync._data, DEFAULTS);
+  });
+}

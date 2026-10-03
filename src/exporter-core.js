@@ -155,6 +155,7 @@
 
     const warnings = [];
     const includeThinking = !!options.includeThinking;
+    const boldTurnLabels = !!options.boldTurnLabels;
     const renderOptions = { includeThinking };
     const extractor = SITE_EXTRACTORS[site.id] || extractChatGptMessages;
     const rawMessages = options.snapshots && options.snapshots.length > 0
@@ -166,7 +167,7 @@
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
-        markdown: renderMessageMarkdown(message, warnings, { includeThinking, renderStats }),
+        markdown: renderMessageMarkdown(message, warnings, { includeThinking, boldTurnLabels, renderStats }),
       }))
       .filter((message) => message.markdown.length > 0);
 
@@ -205,10 +206,11 @@
       title: cleanTitle(options.title || doc.title || "Conversation"),
       messages,
       warnings: uniqueStrings(aggregateSourceLessMathWarnings(warnings)),
-      // Message headings are already nested beneath the turn heading (computed
+      // Message headings are already nested for this label style (computed
       // while code was still opaque); serializeMarkdown must not re-derive them
       // from the final text, where code lines can look like headings.
       headingsNormalized: true,
+      boldTurnLabels,
     };
   }
 
@@ -622,7 +624,7 @@
       .filter(Boolean)
       .join("\n\n");
     // Code is still opaque here, so heading detection only ever sees prose.
-    const nested = normalizeMarkdownHeadingLevels(closeUnterminatedFence(body), TURN_HEADING_LEVEL);
+    const nested = normalizeMessageHeadings(closeUnterminatedFence(body), renderOptions.boldTurnLabels);
     // Trim blank lines only: leading spaces of verbatim user text are content.
     return expandCodePlaceholders(finalizeHardBreaks(nested), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
   }
@@ -1633,6 +1635,10 @@
 
   function serializeMarkdown(conversation, options = {}) {
     const exportedAt = normalizeExportedAt(options.exportedAt);
+    // Extracted headings must keep the label style they were normalized against.
+    const boldTurnLabels = typeof conversation.boldTurnLabels === "boolean"
+      ? conversation.boldTurnLabels
+      : !conversation.headingsNormalized && !!options.boldTurnLabels;
     const lines = [
       renderAtxHeading(1, conversation.title || "Conversation"),
       "",
@@ -1643,18 +1649,19 @@
     ];
 
     groupMessagesByRound(conversation.messages || []).forEach((round, index) => {
-      const roundHeading = renderAtxHeading(ROUND_HEADING_LEVEL, `Round ${index + 1}`);
-      const roundHeadingLevel = readAtxHeadingLevel(roundHeading) || ROUND_HEADING_LEVEL;
-      const turnHeadingLevel = Math.min(MARKDOWN_MAX_HEADING_LEVEL, roundHeadingLevel + 1);
+      const roundHeading = boldTurnLabels
+        ? `**Round ${index + 1}**`
+        : renderAtxHeading(ROUND_HEADING_LEVEL, `Round ${index + 1}`);
       lines.push(roundHeading, "");
       for (const message of round) {
-        const turnHeading = renderAtxHeading(turnHeadingLevel, message.role);
-        const detectedTurnHeadingLevel = readAtxHeadingLevel(turnHeading) || turnHeadingLevel;
+        const turnHeading = boldTurnLabels
+          ? `**${cleanInline(message.role)}**`
+          : renderAtxHeading(TURN_HEADING_LEVEL, message.role);
         const content = !message.markdown
           ? "_(empty message)_"
           : conversation.headingsNormalized
             ? message.markdown
-            : normalizeMarkdownHeadingLevels(message.markdown, detectedTurnHeadingLevel);
+            : normalizeMessageHeadings(message.markdown, boldTurnLabels);
         lines.push(turnHeading, "", content, "");
       }
     });
@@ -1675,12 +1682,11 @@
     return `${"#".repeat(safeLevel)} ${cleanInline(text)}`;
   }
 
-  function readAtxHeadingLevel(markdownHeading) {
-    const match = String(markdownHeading || "").match(/^(#{1,6})(?=[ \t]|$)/);
-    return match ? match[1].length : 0;
+  function normalizeMessageHeadings(markdown, boldTurnLabels) {
+    return normalizeMarkdownHeadingLevels(markdown, boldTurnLabels ? 1 : TURN_HEADING_LEVEL, boldTurnLabels);
   }
 
-  function normalizeMarkdownHeadingLevels(markdown, parentHeadingLevel) {
+  function normalizeMarkdownHeadingLevels(markdown, parentHeadingLevel, rebase = false) {
     const text = String(markdown || "");
     let shallowestLevel = MARKDOWN_MAX_HEADING_LEVEL + 1;
 
@@ -1700,7 +1706,9 @@
       0,
       Math.min(MARKDOWN_MAX_HEADING_LEVEL - 1, Number(parentHeadingLevel) || 0),
     );
-    const offset = Math.max(0, safeParentLevel + 1 - shallowestLevel);
+    // Bold labels free the levels below the title even when content starts deep.
+    const difference = safeParentLevel + 1 - shallowestLevel;
+    const offset = rebase ? difference : Math.max(0, difference);
     if (offset === 0) {
       return text;
     }
