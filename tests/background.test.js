@@ -28,6 +28,12 @@ function createChromeMock(overrides = {}) {
     downloadCalls: [],
     nextDownloadId: 1,
     failDownload: null,
+    scanGate: null,
+    downloadState: "complete",
+    items: new Map(),
+    searchCalls: [],
+    searchError: null,
+    searchGate: null,
   };
   const chrome = {
     runtime: {
@@ -52,6 +58,7 @@ function createChromeMock(overrides = {}) {
           if (source.includes("__version")) {
             return [{ result: true }]; // core already current in the tab
           }
+          if (state.scanGate) await state.scanGate;
           return [{ result: overrides.exportResult || EXPORT_RESULT }];
         }
         return [{}];
@@ -64,8 +71,22 @@ function createChromeMock(overrides = {}) {
           listeners.determiningFilename = listeners.determiningFilename.filter((item) => item !== fn);
         },
       },
-      onChanged: { addListener: (fn) => listeners.changed.push(fn) },
-      onErased: { addListener: (fn) => listeners.erased.push(fn) },
+      onChanged: {
+        addListener: (fn) => listeners.changed.push(fn),
+        removeListener: (fn) => { listeners.changed = listeners.changed.filter((item) => item !== fn); },
+      },
+      onErased: {
+        addListener: (fn) => listeners.erased.push(fn),
+        removeListener: (fn) => { listeners.erased = listeners.erased.filter((item) => item !== fn); },
+      },
+      search: async ({ id }) => {
+        state.searchCalls.push(id);
+        assert.ok(listeners.changed.length > 1, "outcome listener must precede search");
+        assert.ok(listeners.erased.length > 1, "erase listener must precede search");
+        if (state.searchGate) await state.searchGate;
+        if (state.searchError) throw new Error(state.searchError);
+        return state.items.has(id) ? [{ ...state.items.get(id) }] : [];
+      },
       download: async (options) => {
         state.downloadCalls.push(options);
         if (state.failDownload) {
@@ -76,6 +97,7 @@ function createChromeMock(overrides = {}) {
         }
         const id = state.nextDownloadId;
         state.nextDownloadId += 1;
+        state.items.set(id, { id, state: state.downloadState });
         return id;
       },
     },
@@ -97,11 +119,33 @@ function createChromeMock(overrides = {}) {
       },
     },
   };
-  return { chrome, listeners, sentMessages, sessionData, state };
+  function fireChanged(delta) {
+    const item = state.items.get(delta.id);
+    if (item) {
+      if (delta.state) item.state = delta.state.current;
+      if (delta.error) item.error = delta.error.current;
+    }
+    for (const listener of [...listeners.changed]) listener(delta);
+  }
+  function fireErased(id) {
+    state.items.delete(id);
+    for (const listener of [...listeners.erased]) listener(id);
+  }
+  return { chrome, listeners, sentMessages, sessionData, state, fireChanged, fireErased };
 }
 
 function loadBackground(mock) {
-  const sandbox = { chrome: mock.chrome, console, TextEncoder, setTimeout, clearTimeout };
+  mock.timers = new Map();
+  let nextTimerId = 1;
+  const sandbox = {
+    chrome: mock.chrome, console, TextEncoder,
+    setTimeout: (callback, delay) => {
+      const id = nextTimerId++;
+      mock.timers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout: (id) => mock.timers.delete(id),
+  };
   vm.createContext(sandbox);
   const source = fs.readFileSync(BACKGROUND_PATH, "utf8");
   new vm.Script(source, { filename: "background.js" }).runInContext(sandbox);
@@ -121,20 +165,26 @@ function flushMicrotasks() {
 
 test("export flow works on the Chrome 116-149 surface (no offscreen.hasDocument)", async () => {
   const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
   const handler = loadBackground(mock);
 
-  const response = await startExport(handler, 7);
+  const pending = startExport(handler, 7);
+  await flushMicrotasks();
+
+  assert.deepEqual(
+    Object.keys(mock.sessionData.activeDownloads || {}),
+    ["1"],
+    "download bookkeeping is persisted for restart-safe cleanup",
+  );
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  const response = await pending;
 
   assert.equal(response.ok, true);
   assert.equal(response.messageCount, 2);
   assert.equal(mock.state.createDocumentCalls, 1);
   assert.equal(mock.state.downloadCalls.length, 1);
   assert.match(mock.state.downloadCalls[0].url, /^blob:mock-/);
-  assert.deepEqual(
-    Object.keys(mock.sessionData.activeDownloads || {}),
-    ["1"],
-    "download bookkeeping is persisted for restart-safe cleanup",
-  );
+  assert.equal(response.outcome, "saved");
 });
 
 test("concurrent exports share a single offscreen document creation", async () => {
@@ -159,12 +209,13 @@ test("concurrent exports share a single offscreen document creation", async () =
 test("a second export on the same tab is rejected while one is running", async () => {
   const mock = createChromeMock();
   let releaseGate;
-  mock.state.createDocumentGate = new Promise((resolve) => {
+  mock.state.scanGate = new Promise((resolve) => {
     releaseGate = resolve;
   });
   const handler = loadBackground(mock);
 
   const first = startExport(handler, 5);
+  await flushMicrotasks();
   const secondResponse = await startExport(handler, 5);
   releaseGate();
   const firstResponse = await first;
@@ -262,11 +313,12 @@ test("offscreen document revokes URLs, closes itself when empty, and expires orp
 
 test("the filename listener is registered only while one of our downloads is pending", async () => {
   const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
   const handler = loadBackground(mock);
   assert.equal(mock.listeners.determiningFilename.length, 0, "idle worker must not join filename arbitration");
 
-  const response = await startExport(handler, 11);
-  assert.equal(response.ok, true);
+  const pending = startExport(handler, 11);
+  await flushMicrotasks();
   assert.equal(mock.listeners.determiningFilename.length, 1, "listener present while our download is pending");
 
   // Another extension's / the user's download is left alone.
@@ -284,7 +336,9 @@ test("the filename listener is registered only while one of our downloads is pen
   // suggestion, so it stays until the download reaches a terminal state.
   assert.equal(mock.listeners.determiningFilename.length, 1);
 
-  mock.listeners.changed[0]({ id: 1, state: { current: "complete" } });
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  const response = await pending;
+  assert.equal(response.ok, true);
   await flushMicrotasks();
   await flushMicrotasks();
   assert.equal(mock.listeners.determiningFilename.length, 0, "listener removed once nothing is pending");
@@ -301,4 +355,140 @@ test("a filename Chrome rejects as invalid falls back to a safe name instead of 
   assert.equal(mock.state.downloadCalls.length, 2);
   assert.match(mock.state.downloadCalls[1].filename, /^chat-export-\d{8}T\d{6}Z\.md$/);
   assert.equal(mock.state.downloadCalls[1].url, mock.state.downloadCalls[0].url, "same blob is reused");
+});
+
+function assertOutcomeListenersRemoved(mock) {
+  assert.equal(mock.listeners.changed.length, 1, "only the permanent cleanup listener remains");
+  assert.equal(mock.listeners.erased.length, 1, "only the permanent erase listener remains");
+  assert.equal(mock.timers.size, 0);
+}
+
+async function assertDownloadCleaned(mock) {
+  await flushMicrotasks();
+  assertOutcomeListenersRemoved(mock);
+  assert.equal(mock.listeners.determiningFilename.length, 0);
+  assert.deepEqual(Object.keys(mock.sessionData.activeDownloads || {}), []);
+  const revokes = mock.sentMessages.filter((message) => message.kind === "revoke-blob-url");
+  assert.equal(revokes.length, 1, "the blob is revoked once");
+  assert.equal(revokes[0].url, mock.state.downloadCalls[0].url);
+}
+
+test("an already complete Save As off download is saved and cleaned after search", async () => {
+  const mock = createChromeMock();
+  const response = await startExport(loadBackground(mock), 20);
+  assert.equal(response.ok, true);
+  assert.equal(response.outcome, "saved");
+  assert.equal(response.byteLength, Buffer.byteLength(EXPORT_RESULT.markdown));
+  assert.equal(mock.state.downloadCalls[0].saveAs, false);
+  assert.deepEqual(mock.state.searchCalls, [1]);
+  await assertDownloadCleaned(mock);
+});
+
+for (const scenario of [
+  { name: "later completion", state: "complete", outcome: "saved" },
+  { name: "user cancellation", state: "interrupted", error: "USER_CANCELED", outcome: "cancelled" },
+  { name: "cancellation reason from search", state: "interrupted", error: "USER_CANCELED", lookup: true, outcome: "cancelled" },
+  { name: "network interruption", state: "interrupted", error: "NETWORK_FAILED", outcome: "failed" },
+  { name: "failure reason from search", state: "interrupted", error: "FILE_ACCESS_DENIED", lookup: true, outcome: "failed" },
+  { name: "erase cancellation", erased: true, outcome: "cancelled" },
+]) {
+  test(`download outcome handles ${scenario.name} and removes its listeners`, async () => {
+    const mock = createChromeMock({ exportResult: { ...EXPORT_RESULT, saveAs: true, warnings: ["Partial capture"] } });
+    mock.state.downloadState = "in_progress";
+    let responded = false;
+    const pending = startExport(loadBackground(mock), 21).then((response) => { responded = true; return response; });
+    await flushMicrotasks();
+    assert.equal(responded, false, "starting a download is not success");
+    mock.fireChanged({ id: 999, state: { current: "complete" } });
+    mock.fireErased(999);
+    await flushMicrotasks();
+    assert.equal(responded, false, "other downloads cannot settle this export");
+    if (scenario.erased) {
+      mock.fireErased(1);
+    } else {
+      if (scenario.lookup) mock.state.items.get(1).error = scenario.error;
+      mock.fireChanged({
+        id: 1,
+        state: { current: scenario.state },
+        ...(scenario.error && !scenario.lookup ? { error: { current: scenario.error } } : {}),
+      });
+    }
+    const response = await pending;
+    assert.equal(response.ok, true);
+    assert.equal(response.outcome, scenario.outcome);
+    assert.equal(response.messageCount, 2);
+    assert.equal(response.warnings[0], "Partial capture");
+    assert.equal(response.reason, scenario.outcome === "failed" ? scenario.error : undefined);
+    assert.equal(mock.state.searchCalls.length, scenario.lookup ? 2 : 1);
+    await assertDownloadCleaned(mock);
+  });
+}
+
+test("download timeout reports pending, preserves cleanup, and removes outcome listeners", async () => {
+  const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
+  const pending = startExport(loadBackground(mock), 22);
+  await flushMicrotasks();
+  const [timer] = mock.timers.values();
+  assert.equal(timer.delay, 4 * 60 * 1000);
+  timer.callback();
+  const response = await pending;
+  assert.equal(response.ok, true);
+  assert.equal(response.outcome, "pending");
+  assertOutcomeListenersRemoved(mock);
+  assert.equal(mock.listeners.determiningFilename.length, 1);
+  assert.equal(Object.keys(mock.sessionData.activeDownloads).length, 1);
+  assert.equal(mock.sentMessages.some((message) => message.kind === "revoke-blob-url"), false);
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  await assertDownloadCleaned(mock);
+});
+
+test("the tab guard is released while the first download still awaits a decision", async () => {
+  const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
+  const handler = loadBackground(mock);
+  const first = startExport(handler, 23);
+  await flushMicrotasks();
+  const second = startExport(handler, 23);
+  await flushMicrotasks();
+  assert.equal(mock.state.downloadCalls.length, 2);
+  mock.fireErased(1);
+  mock.fireChanged({ id: 2, state: { current: "complete" } });
+  assert.equal((await first).outcome, "cancelled");
+  assert.equal((await second).outcome, "saved");
+  assertOutcomeListenersRemoved(mock);
+});
+
+test("an erase after an interruption cannot overwrite its reason lookup", async () => {
+  const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
+  const pending = startExport(loadBackground(mock), 24);
+  await flushMicrotasks();
+  mock.state.items.get(1).error = "FILE_FAILED";
+  mock.fireChanged({ id: 1, state: { current: "interrupted" } });
+  mock.fireErased(1);
+  assert.equal((await pending).reason, "FILE_FAILED");
+  assertOutcomeListenersRemoved(mock);
+});
+
+test("an item erased before the initial search is cancelled and cleaned", async () => {
+  const mock = createChromeMock();
+  let releaseSearch;
+  mock.state.searchGate = new Promise((resolve) => { releaseSearch = resolve; });
+  const pending = startExport(loadBackground(mock), 25);
+  await flushMicrotasks();
+  mock.state.items.delete(1);
+  releaseSearch();
+  assert.equal((await pending).outcome, "cancelled");
+  await assertDownloadCleaned(mock);
+});
+
+test("a failed initial search keeps listening for completion", async () => {
+  const mock = createChromeMock();
+  mock.state.searchError = "Download lookup unavailable";
+  const pending = startExport(loadBackground(mock), 26);
+  await flushMicrotasks();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  assert.equal((await pending).outcome, "saved");
+  await assertDownloadCleaned(mock);
 });

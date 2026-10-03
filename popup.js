@@ -47,14 +47,31 @@
 
       // The background worker runs the whole export so closing the popup
       // (or the Save As dialog taking focus) cannot abort it mid-scan.
-      const response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id });
+      let response;
+      try {
+        response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id });
+      } catch (error) {
+        if (/message (?:port|channel) closed|receiving end does not exist/i.test(String(error && error.message))) {
+          setStatus("The export may still be in Chrome's downloads. Check there for its status.");
+          return;
+        }
+        throw error;
+      }
       if (!response || !response.ok) {
         throw new Error(response && response.error ? response.error : "Export failed.");
       }
 
       setWarnings(response.warnings || []);
-      const sizeKb = (response.byteLength / 1024).toFixed(1);
-      setStatus(`Exported ${response.messageCount} messages (${sizeKb} KB) from ${site.label}.`);
+      if (response.outcome === "saved") {
+        const sizeKb = (response.byteLength / 1024).toFixed(1);
+        setStatus(`Exported ${response.messageCount} messages (${sizeKb} KB) from ${site.label}.`);
+      } else if (response.outcome === "cancelled") {
+        setStatus("Export cancelled: the file was not saved.");
+      } else if (response.outcome === "failed") {
+        setStatus(`Download failed (${response.reason || "UNKNOWN"}).`);
+      } else {
+        setStatus("Download started. Finish the Save As dialog to save the file.");
+      }
     } catch (error) {
       setStatus(error && error.message ? error.message : String(error));
     } finally {

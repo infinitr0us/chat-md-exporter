@@ -19,6 +19,7 @@ const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js"];
 const CONTENT_FILE = "src/content-script.js";
 const OFFSCREEN_DOCUMENT_URL = "offscreen.html";
 const SESSION_DOWNLOADS_KEY = "activeDownloads";
+const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
@@ -101,33 +102,36 @@ async function handleStartExport({ tabId }) {
     throw new Error("An export is already running for this tab.");
   }
   activeExports.add(tabId);
+  let execution;
   try {
     await ensureScriptsInjected(tabId);
 
-    const [execution] = await chrome.scripting.executeScript({
+    [execution] = await chrome.scripting.executeScript({
       target: { tabId },
       func: () => window.ChatMarkdownExporterContent.exportCurrentConversation(),
     });
-
-    const result = execution && execution.result;
-    if (!result || !result.markdown || !result.filename) {
-      throw new Error("The page did not return an export result.");
-    }
-
-    const download = await downloadMarkdown({
-      markdown: result.markdown,
-      filename: result.filename,
-      saveAs: result.saveAs,
-    });
-
-    return {
-      messageCount: result.messageCount,
-      warnings: result.warnings || [],
-      byteLength: download.byteLength,
-    };
   } finally {
     activeExports.delete(tabId);
   }
+
+  const result = execution && execution.result;
+  if (!result || !result.markdown || !result.filename) {
+    throw new Error("The page did not return an export result.");
+  }
+
+  const download = await downloadMarkdown({
+    markdown: result.markdown,
+    filename: result.filename,
+    saveAs: result.saveAs,
+  });
+
+  return {
+    messageCount: result.messageCount,
+    warnings: result.warnings || [],
+    byteLength: download.byteLength,
+    outcome: download.outcome,
+    ...(download.reason ? { reason: download.reason } : {}),
+  };
 }
 
 async function ensureScriptsInjected(tabId) {
@@ -187,7 +191,73 @@ async function downloadMarkdown({ markdown, filename, saveAs }) {
   }
 
   await rememberDownload(downloadId, url);
-  return { downloadId, byteLength: new TextEncoder().encode(markdown).length };
+  const outcome = await waitForDownloadOutcome(downloadId);
+  return { downloadId, byteLength: new TextEncoder().encode(markdown).length, ...outcome };
+}
+
+function waitForDownloadOutcome(downloadId) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let terminalStateSeen = false;
+    const timer = setTimeout(() => finish({ outcome: "pending" }), DOWNLOAD_OUTCOME_TIMEOUT_MS);
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+      chrome.downloads.onErased.removeListener(onErased);
+      resolve(result);
+    }
+
+    async function observe(state, error, fromSearch = false) {
+      if (settled || terminalStateSeen || (state !== "complete" && state !== "interrupted")) return;
+      terminalStateSeen = true;
+      // The initial search also catches completions that preceded bookkeeping.
+      if (fromSearch) cleanupDownload(downloadId).catch(() => {});
+      if (state === "complete") {
+        finish({ outcome: "saved" });
+        return;
+      }
+      let reason = error;
+      if (!reason) {
+        try {
+          const [item] = await chrome.downloads.search({ id: downloadId });
+          reason = item && item.error;
+        } catch (_error) {
+          // An interruption is still a failure if Chrome cannot supply its reason.
+        }
+      }
+      finish(reason === "USER_CANCELED"
+        ? { outcome: "cancelled" }
+        : { outcome: "failed", reason: reason || "UNKNOWN" });
+    }
+
+    function onChanged(delta) {
+      if (delta.id === downloadId && delta.state) {
+        observe(delta.state.current, delta.error && delta.error.current);
+      }
+    }
+
+    function onErased(id) {
+      if (id === downloadId && !terminalStateSeen) finish({ outcome: "cancelled" });
+    }
+
+    chrome.downloads.onChanged.addListener(onChanged);
+    chrome.downloads.onErased.addListener(onErased);
+    chrome.downloads.search({ id: downloadId }).then((items) => {
+      if (settled || terminalStateSeen) return;
+      if (items.length === 0) {
+        // An id returned by download() that is already gone was erased before listening.
+        cleanupDownload(downloadId).catch(() => {});
+        finish({ outcome: "cancelled" });
+      } else {
+        observe(items[0].state, items[0].error, true);
+      }
+    }).catch(() => {
+      // Keep listening if the initial lookup fails; the timeout remains neutral.
+    });
+  });
 }
 
 function startDownload(url, filename, saveAs) {
