@@ -157,10 +157,10 @@
     const includeThinking = !!options.includeThinking;
     const boldTurnLabels = !!options.boldTurnLabels;
     const renderOptions = { includeThinking };
-    const extractor = SITE_EXTRACTORS[site.id] || extractChatGptMessages;
+    const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
     const rawMessages = options.snapshots && options.snapshots.length > 0
       ? messagesFromSnapshots(options.snapshots, site, renderOptions)
-      : extractor(doc, renderOptions);
+      : adapter.listTurns(doc).flatMap((turn) => adapter.refine(turn.node, turn.role, renderOptions));
 
     const filledMessages = fillUnknownRoles(rawMessages, warnings);
     const renderStats = { thinkingBlocks: 0 };
@@ -263,55 +263,39 @@
   }
 
   function messagesFromSnapshots(snapshots, site, renderOptions = {}) {
+    const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
     const out = [];
     for (const snap of snapshots) {
       if (!snap || !snap.clone) continue;
-      if (snap.role === "turn-pair") {
-        out.push(...splitTurnPairSnapshot(site.id, snap.clone, renderOptions));
-        continue;
-      }
-      out.push(...refineSnapshotMessage(site.id, snap.clone, snap.role, renderOptions));
+      out.push(...adapter.refine(snap.clone, snap.role, renderOptions));
     }
     return out;
   }
 
-  function splitTurnPairSnapshot(siteId, clone, renderOptions) {
-    if (siteId === "gemini") {
-      return splitGeminiTurnPair(clone, renderOptions);
-    }
-    return splitClaudeTurn(clone, renderOptions);
+  function listChatGptTurns(doc) {
+    const roleNodes = queryAll(doc, "[data-message-author-role]");
+    const nodes = roleNodes.length > 0
+      ? dedupeContained(roleNodes)
+      : queryAll(doc, "article, [data-testid^='conversation-turn-']");
+    return nodes.map((node) => ({
+      node,
+      role: roleNodes.length > 0 ? node.getAttribute("data-message-author-role") || null : inferRole(node),
+      signature: stableSignature(node, "msg") || textSignature(node, "msg"),
+    })).filter((turn) => turn.signature);
   }
 
-  // Snapshot clones hold the same turn nodes the live extractors refine, so route
-  // them through the same per-site logic to keep both paths consistent.
-  function refineSnapshotMessage(siteId, node, role, renderOptions) {
-    if (siteId === "kimi") {
-      return refineKimiMessage(node, role, renderOptions);
-    }
-    if (siteId === "deepseek") {
-      return refineDeepseekMessage(node, role, renderOptions);
-    }
+  function refineChatGptMessage(node, role) {
     return [{ node, role: role || null }];
   }
 
-  function extractChatGptMessages(doc) {
-    const roleNodes = queryAll(doc, "[data-message-author-role]");
-    if (roleNodes.length > 0) {
-      return dedupeContained(roleNodes).map((node) => ({
+  function listClaudeTurns(doc) {
+    const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
+    if (pairs.length > 0) {
+      return pairs.map((node) => ({
         node,
-        role: node.getAttribute("data-message-author-role"),
-      }));
-    }
-
-    return queryAll(doc, "article, [data-testid^='conversation-turn-']")
-      .map((node) => ({ node, role: inferRole(node) }))
-      .filter((message) => message.node);
-  }
-
-  function extractClaudeMessages(doc, renderOptions = {}) {
-    const pairMessages = extractClaudeTurnPairs(doc, renderOptions);
-    if (pairMessages.length > 0) {
-      return pairMessages;
+        role: "turn-pair",
+        signature: textSignature(node, "pair"),
+      })).filter((turn) => turn.signature);
     }
 
     const candidates = [];
@@ -330,7 +314,12 @@
     return sortByDocumentOrder(dedupeCandidates(candidates)).map((candidate) => ({
       node: candidate.node,
       role: candidate.role,
-    }));
+      signature: textSignature(candidate.node, candidate.role || "msg"),
+    })).filter((turn) => turn.signature);
+  }
+
+  function refineClaudeMessage(node, role, renderOptions = {}) {
+    return role === "turn-pair" ? splitClaudeTurn(node, renderOptions) : refineChatGptMessage(node, role);
   }
 
   const CLAUDE_TURN_PAIR_SELECTORS = [
@@ -339,11 +328,6 @@
     "[data-testid^='conversation-turn-']",
     "[data-testid='turn']",
   ].join(", ");
-
-  function extractClaudeTurnPairs(doc, renderOptions = {}) {
-    const containers = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
-    return containers.flatMap((container) => splitClaudeTurn(container, renderOptions));
-  }
 
   // Shared by the live and snapshot paths. File attachments render as chips next
   // to (not inside) the user bubble, so collect them from the turn container.
@@ -410,10 +394,6 @@
   // Kimi (kimi.com): flat list of .chat-content-item-{user,assistant} items keyed by
   // data-archer-id. Class names are the stable surface; data-v-* attributes are Vue
   // scoped-style hashes that change per build and must not be selected on.
-  function extractKimiMessages(doc, renderOptions = {}) {
-    return listKimiTurns(doc).flatMap((turn) => refineKimiMessage(turn.node, turn.role, renderOptions));
-  }
-
   function listKimiTurns(doc) {
     return queryAll(doc, ".chat-content-item-user, .chat-content-item-assistant")
       .map((node) => {
@@ -449,10 +429,6 @@
   // message. Assistant messages carry .ds-assistant-message-main-content; user
   // messages are unmarked plain text. No stable message ids — only the positional
   // data-virtual-list-item-key on the wrapper.
-  function extractDeepseekMessages(doc, renderOptions = {}) {
-    return listDeepseekTurns(doc).flatMap((turn) => refineDeepseekMessage(turn.node, turn.role, renderOptions));
-  }
-
   function listDeepseekTurns(doc) {
     return queryAll(doc, ".ds-message")
       .map((node) => {
@@ -495,10 +471,6 @@
   // stable turn id (also embedded in response ids as r_<id>). data-test-id (with a
   // dash) is the stable hook; Angular _ngcontent-*/ng-star-inserted attributes are
   // build-specific and must not be selected on.
-  function extractGeminiMessages(doc, renderOptions = {}) {
-    return listGeminiTurnPairs(doc).flatMap((turn) => splitGeminiTurnPair(turn.node, renderOptions));
-  }
-
   function listGeminiTurnPairs(doc) {
     return uniqueNodes(queryAll(doc, ".conversation-container"))
       .filter((node) => queryOne(node, "user-query") || queryOne(node, "model-response"))
@@ -508,6 +480,10 @@
         signature: stableSignature(node, "pair") || textSignature(node, "pair"),
       }))
       .filter((turn) => turn.signature);
+  }
+
+  function refineGeminiMessage(node, role, renderOptions = {}) {
+    return role === "turn-pair" ? splitGeminiTurnPair(node, renderOptions) : refineChatGptMessage(node, role);
   }
 
   function splitGeminiTurnPair(container, renderOptions = {}) {
@@ -532,12 +508,12 @@
     return messages;
   }
 
-  const SITE_EXTRACTORS = {
-    chatgpt: extractChatGptMessages,
-    claude: extractClaudeMessages,
-    kimi: extractKimiMessages,
-    deepseek: extractDeepseekMessages,
-    gemini: extractGeminiMessages,
+  const SITE_ADAPTERS = {
+    chatgpt: { listTurns: listChatGptTurns, refine: refineChatGptMessage },
+    claude: { listTurns: listClaudeTurns, refine: refineClaudeMessage },
+    kimi: { listTurns: listKimiTurns, refine: refineKimiMessage },
+    deepseek: { listTurns: listDeepseekTurns, refine: refineDeepseekMessage },
+    gemini: { listTurns: listGeminiTurnPairs, refine: refineGeminiMessage },
   };
 
   function addCandidates(target, nodes, role, roleFactory) {
@@ -1855,40 +1831,8 @@
     if (!site) {
       return [];
     }
-    if (site.id === "chatgpt") {
-      return queryAll(doc, "[data-message-author-role]").map((node) => ({
-        node,
-        role: node.getAttribute("data-message-author-role"),
-        signature: stableSignature(node, "msg") || textSignature(node, "msg"),
-      })).filter((turn) => turn.signature);
-    }
-    if (site.id === "kimi") {
-      return listKimiTurns(doc);
-    }
-    if (site.id === "deepseek") {
-      return listDeepseekTurns(doc);
-    }
-    if (site.id === "gemini") {
-      return listGeminiTurnPairs(doc);
-    }
-    const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
-    if (pairs.length > 0) {
-      return pairs.map((node) => ({
-        node,
-        role: "turn-pair",
-        signature: textSignature(node, "pair"),
-      })).filter((turn) => turn.signature);
-    }
-    const candidates = [];
-    addCandidates(candidates, queryAll(doc, "[data-testid='user-message']"), "user");
-    addCandidates(candidates, queryAll(doc, "[data-testid='assistant-message']"), "assistant");
-    addCandidates(candidates, queryAll(doc, ".font-claude-response"), "assistant");
-    addCandidates(candidates, queryAll(doc, ".font-claude-message"), "assistant");
-    return sortByDocumentOrder(dedupeCandidates(candidates)).map((candidate) => ({
-      node: candidate.node,
-      role: candidate.role,
-      signature: textSignature(candidate.node, candidate.role || "msg"),
-    })).filter((turn) => turn.signature);
+    const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
+    return adapter.listTurns(doc);
   }
 
   function stableSignature(node, prefix) {
@@ -1900,9 +1844,17 @@
   }
 
   function textSignature(node, prefix) {
-    const text = normalizeText(node.textContent || "").trim().slice(0, 240);
+    let text = normalizeText(node.textContent || "").trim().slice(0, 240);
     if (text.length === 0) {
-      return "";
+      // Image and math sources can be substantive without any text. Equal
+      // content still needs the collector's neighbour proof, so keep :t:.
+      const sources = [node, ...queryAll(node, "img, [data-latex], [data-tex], [data-math], [data-math-source]")]
+        .map((element) => matchesSelector(element, "img")
+          ? ["img", attr(element, "src"), attr(element, "data-src"), attr(element, "alt"), attr(element, "title")]
+          : ["math", attr(element, "data-latex"), attr(element, "data-tex"), attr(element, "data-math"), attr(element, "data-math-source")])
+        .filter((source) => source.slice(1).some((value) => value.trim()));
+      if (sources.length === 0) return "";
+      text = JSON.stringify(sources);
     }
     return `${prefix}:t:${hashString(text)}:${text.length}`;
   }
