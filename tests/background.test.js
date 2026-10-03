@@ -112,9 +112,11 @@ function createChromeMock(overrides = {}) {
     },
     storage: {
       session: {
-        get: async (key) => (key in sessionData ? { [key]: sessionData[key] } : {}),
+        // Real storage hands out copies, so concurrent read-modify-write cycles
+        // can lose each other's updates; shared references would hide that.
+        get: async (key) => (key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {}),
         set: async (values) => {
-          Object.assign(sessionData, values);
+          Object.assign(sessionData, structuredClone(values));
         },
       },
     },
@@ -456,7 +458,61 @@ test("the tab guard is released while the first download still awaits a decision
   mock.fireChanged({ id: 2, state: { current: "complete" } });
   assert.equal((await first).outcome, "cancelled");
   assert.equal((await second).outcome, "saved");
+  await flushMicrotasks();
   assertOutcomeListenersRemoved(mock);
+  assert.deepEqual(Object.keys(mock.sessionData.activeDownloads), [], "neither download leaves bookkeeping behind");
+  const revoked = mock.sentMessages.filter((message) => message.kind === "revoke-blob-url").map((message) => message.url);
+  assert.deepEqual(revoked.sort(), mock.state.downloadCalls.map((call) => call.url).sort(), "each blob is revoked once");
+});
+
+test("a download that completes and is erased during bookkeeping is still reported saved", async () => {
+  const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
+  let releaseWrite;
+  const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+  const write = mock.chrome.storage.session.set;
+  let gated = true;
+  mock.chrome.storage.session.set = async (values) => {
+    if (gated) {
+      gated = false;
+      await writeGate;
+    }
+    return write(values);
+  };
+  const pending = startExport(loadBackground(mock), 27);
+  await flushMicrotasks();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  mock.fireErased(1);
+  releaseWrite();
+  assert.equal((await pending).outcome, "saved");
+  await assertDownloadCleaned(mock);
+});
+
+test("an interruption whose item is already gone counts as cancelled", async () => {
+  const mock = createChromeMock();
+  mock.state.downloadState = "in_progress";
+  const pending = startExport(loadBackground(mock), 28);
+  await flushMicrotasks();
+  // Chrome may drop the item together with the interruption, before its reason is read.
+  mock.state.items.delete(1);
+  mock.fireChanged({ id: 1, state: { current: "interrupted" } });
+  const response = await pending;
+  assert.equal(response.outcome, "cancelled");
+  assert.equal(response.reason, undefined);
+  await assertDownloadCleaned(mock);
+});
+
+test("only a Save As download tells the popup it is waiting for the dialog", async () => {
+  for (const saveAs of [true, false]) {
+    const mock = createChromeMock({ exportResult: { ...EXPORT_RESULT, saveAs } });
+    mock.state.downloadState = "in_progress";
+    const pending = startExport(loadBackground(mock), 29);
+    await flushMicrotasks();
+    const saving = mock.sentMessages.filter((message) => message.kind === "export-progress" && message.info.phase === "saving");
+    assert.equal(saving.length, saveAs ? 1 : 0);
+    mock.fireChanged({ id: 1, state: { current: "complete" } });
+    assert.equal((await pending).outcome, "saved");
+  }
 });
 
 test("an erase after an interruption cannot overwrite its reason lookup", async () => {

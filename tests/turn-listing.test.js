@@ -210,3 +210,64 @@ test("the collector keeps equal image-only turns in non-overlapping windows", as
     { role: "User", markdown: imageMarkdown }, { role: "Assistant", markdown: "Second answer" },
   ]);
 });
+
+test("an empty Claude wrapper does not hide the flat layout's messages", (t) => {
+  const document = documentFor(t,
+    `<div data-testid="turn"></div>` +
+      `<div data-testid="user-message">Question</div><div data-is-streaming="false"><p>Answer</p></div>`,
+    "claude",
+  );
+  assertParity(document, {}, [{ role: "User", markdown: "Question" }, { role: "Assistant", markdown: "Answer" }]);
+});
+
+test("a ChatGPT wrapper without an id is listed under the id of the one message inside it", (t) => {
+  const document = documentFor(t,
+    `<div data-message-author-role="assistant">` +
+      `<div data-message-author-role="assistant" data-message-id="a1"><p>First answer</p></div></div>`,
+  );
+  const turns = assertParity(document, {}, [{ role: "Assistant", markdown: "First answer" }]);
+  assert.deepEqual(turns.map((turn) => turn.signature), ["msg:id:a1"]);
+});
+
+test("the collector keeps two messages an id-less ChatGPT wrapper shows in turn", async (t) => {
+  const document = documentFor(t, `<main><div data-message-author-role="assistant"></div></main>`);
+  // No id attribute: stableSignature would read it as the message id.
+  const wrapper = document.querySelector("main > div");
+  let scrollTop = 0;
+  const show = (top) => {
+    const id = top < 400 ? "a1" : "a2";
+    const inner = wrapper.firstElementChild;
+    if (!inner || inner.getAttribute("data-message-id") !== id) {
+      wrapper.innerHTML = `<div data-message-author-role="assistant" data-message-id="${id}"><p>Answer ${id}</p></div>`;
+    }
+  };
+  show(0);
+  Object.defineProperty(document, "scrollingElement", {
+    configurable: true,
+    value: { scrollHeight: 800, clientHeight: 400, get scrollTop() { return scrollTop; }, set scrollTop(v) { scrollTop = v; show(v); } },
+  });
+  const collected = await collect(document, { innerHeight: 400, scrollTo(_l, top) { scrollTop = Math.min(top, 400); show(scrollTop); } });
+  assert.deepEqual(
+    exporter.extractConversation(document, { snapshots: collected.snapshots }).messages.map((message) => message.markdown),
+    ["Answer a1", "Answer a2"],
+  );
+});
+
+test("the collector refreshes a turn whose root image changes source", async (t) => {
+  const document = documentFor(t,
+    `<main><img id="pic" data-message-author-role="user" src="https://example.com/preview.png" alt="pic"></main>`,
+  );
+  const scroller = staticScroller(document);
+  let calls = 0;
+  const collected = await collect(document, {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      scroller.scrollTop = top;
+      calls += 1;
+      if (calls === 2) document.getElementById("pic").setAttribute("src", "https://example.com/final.png");
+    },
+  });
+  assert.deepEqual(exporter.extractConversation(document, { snapshots: collected.snapshots }).messages, [
+    { role: "User", markdown: "![pic](https://example.com/final.png)" },
+  ]);
+});

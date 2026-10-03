@@ -31,6 +31,7 @@ const downloadUrls = new Map();
 const activeExports = new Set();
 let creatingOffscreenDocument = null;
 let filenameListenerRegistered = false;
+let sessionDownloadsQueue = Promise.resolve();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.kind !== "start-export") {
@@ -190,9 +191,29 @@ async function downloadMarkdown({ markdown, filename, saveAs }) {
     throw new Error("Chrome did not start the download.");
   }
 
+  // Listen before the asynchronous bookkeeping, so a download that finishes (or
+  // finishes and is erased) in the meantime is not misread from a later search.
+  const outcomePromise = waitForDownloadOutcome(downloadId);
+  if (saveAs !== false) {
+    notifyPopup({ phase: "saving" });
+  }
   await rememberDownload(downloadId, url);
-  const outcome = await waitForDownloadOutcome(downloadId);
+  const outcome = await outcomePromise;
+  if (outcome.outcome !== "pending") {
+    // The permanent listener already cleaned up unless the terminal state came
+    // before rememberDownload; cleanupDownload finds nothing the second time.
+    await cleanupDownload(downloadId);
+  }
   return { downloadId, byteLength: new TextEncoder().encode(markdown).length, ...outcome };
+}
+
+// Best effort: the popup may be closed (the Save As dialog often closes it).
+function notifyPopup(info) {
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ kind: "export-progress", info })).catch(() => {});
+  } catch (_error) {
+    // No receiver; nothing to report to.
+  }
 }
 
 function waitForDownloadOutcome(downloadId) {
@@ -210,11 +231,9 @@ function waitForDownloadOutcome(downloadId) {
       resolve(result);
     }
 
-    async function observe(state, error, fromSearch = false) {
+    async function observe(state, error) {
       if (settled || terminalStateSeen || (state !== "complete" && state !== "interrupted")) return;
       terminalStateSeen = true;
-      // The initial search also catches completions that preceded bookkeeping.
-      if (fromSearch) cleanupDownload(downloadId).catch(() => {});
       if (state === "complete") {
         finish({ outcome: "saved" });
         return;
@@ -223,7 +242,9 @@ function waitForDownloadOutcome(downloadId) {
       if (!reason) {
         try {
           const [item] = await chrome.downloads.search({ id: downloadId });
-          reason = item && item.error;
+          // Gone along with its interruption: the same signal as an erase
+          // before any terminal state, which is how a cancelled Save As can look.
+          reason = item ? item.error : "USER_CANCELED";
         } catch (_error) {
           // An interruption is still a failure if Chrome cannot supply its reason.
         }
@@ -249,10 +270,9 @@ function waitForDownloadOutcome(downloadId) {
       if (settled || terminalStateSeen) return;
       if (items.length === 0) {
         // An id returned by download() that is already gone was erased before listening.
-        cleanupDownload(downloadId).catch(() => {});
         finish({ outcome: "cancelled" });
       } else {
-        observe(items[0].state, items[0].error, true);
+        observe(items[0].state, items[0].error);
       }
     }).catch(() => {
       // Keep listening if the initial lookup fails; the timeout remains neutral.
@@ -281,10 +301,10 @@ function fallbackFilename() {
 async function rememberDownload(downloadId, url) {
   downloadUrls.set(downloadId, url);
   try {
-    const stored = await chrome.storage.session.get(SESSION_DOWNLOADS_KEY);
-    const all = stored[SESSION_DOWNLOADS_KEY] || {};
-    all[downloadId] = url;
-    await chrome.storage.session.set({ [SESSION_DOWNLOADS_KEY]: all });
+    await updateSessionDownloads((all) => {
+      all[downloadId] = url;
+      return true;
+    });
   } catch (_error) {
     // The in-memory map still covers the common case.
   }
@@ -294,15 +314,16 @@ async function cleanupDownload(downloadId) {
   let url = downloadUrls.get(downloadId) || null;
   downloadUrls.delete(downloadId);
   try {
-    const stored = await chrome.storage.session.get(SESSION_DOWNLOADS_KEY);
-    const all = stored[SESSION_DOWNLOADS_KEY] || {};
-    if (!url && typeof all[downloadId] === "string") {
-      url = all[downloadId];
-    }
-    if (downloadId in all) {
+    await updateSessionDownloads((all) => {
+      if (!url && typeof all[downloadId] === "string") {
+        url = all[downloadId];
+      }
+      if (!(downloadId in all)) {
+        return false;
+      }
       delete all[downloadId];
-      await chrome.storage.session.set({ [SESSION_DOWNLOADS_KEY]: all });
-    }
+      return true;
+    });
   } catch (_error) {
     // Best effort — the offscreen document expires orphaned URLs on its own.
   }
@@ -311,6 +332,21 @@ async function cleanupDownload(downloadId) {
   }
   forgetPendingFilename(url);
   await revokeBlobUrl(url);
+}
+
+// storage.session has no atomic update, and concurrent downloads each read,
+// change and write the whole map: run those cycles one at a time so one cannot
+// restore an entry another has just deleted. `change` returns whether to write.
+function updateSessionDownloads(change) {
+  const run = sessionDownloadsQueue.then(async () => {
+    const stored = await chrome.storage.session.get(SESSION_DOWNLOADS_KEY);
+    const all = stored[SESSION_DOWNLOADS_KEY] || {};
+    if (change(all)) {
+      await chrome.storage.session.set({ [SESSION_DOWNLOADS_KEY]: all });
+    }
+  });
+  sessionDownloadsQueue = run.catch(() => {});
+  return run;
 }
 
 async function ensureOffscreenDocument() {

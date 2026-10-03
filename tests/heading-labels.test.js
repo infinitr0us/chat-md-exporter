@@ -71,8 +71,9 @@ for (const boldTurnLabels of [false, true]) {
     const markdown = exporter.serializeMarkdown(conversation, { exportedAt, boldTurnLabels });
     const prefix = boldTurnLabels ? "##" : "####";
     assert.match(markdown, new RegExp(`^${prefix} One$`, "m"));
-    assert.match(markdown, new RegExp(`^${prefix} Deep start$`, "m"));
-    assert.match(markdown, boldTurnLabels ? /^##### Deep end$/m : /^###### Deep end$/m);
+    // Bold mode only ever shifts headings down, so a message starting at h3 keeps its levels.
+    assert.match(markdown, boldTurnLabels ? /^### Deep start$/m : /^#### Deep start$/m);
+    assert.match(markdown, /^###### Deep end$/m);
     assert.match(markdown, /```md\n# Code\n```/);
     assert.match(markdown, /> ```md\n> # Code\n> ```/);
     for (const role of ["System", "User", "Tool", "Assistant"]) {
@@ -84,9 +85,26 @@ for (const boldTurnLabels of [false, true]) {
   });
 }
 
-test("bold mode rebases a message beginning at h3 beneath the title", (t) => {
+test("bold mode keeps a message beginning at h3 at its own distinct levels", (t) => {
   const conversation = exporter.extractConversation(headingDocument(t, 3), { boldTurnLabels: true });
-  assert.match(conversation.messages[1].markdown, /^## Section 1\n\n### Section 2\n\n#### Section 3\n\n##### Section 4/);
+  assert.match(conversation.messages[1].markdown, /^### Section 1\n\n#### Section 2\n\n##### Section 3\n\n###### Section 4/);
+});
+
+// Headings deeper than a list item's first line (here under the 5-wide "100.")
+// are not recognised as headings by the line scan, so they are never shifted.
+// Lifting the recognised ones would put the outer h4 above the inner h3.
+test("bold mode never lifts headings above list-nested headings it cannot shift", (t) => {
+  const dom = new JSDOM(
+    `<title>Lists</title><main><article data-message-author-role="user"><p>Question</p></article>` +
+      `<article data-message-author-role="assistant"><div class="markdown"><h4>Outer</h4>` +
+      `<ol start="100"><li><p>Item</p><h3>Inner</h3></li></ol></div></article></main>`,
+    { url },
+  );
+  t.after(() => dom.window.close());
+  for (const boldTurnLabels of [false, true]) {
+    const conversation = exporter.extractConversation(dom.window.document, { boldTurnLabels });
+    assert.equal(conversation.messages[1].markdown, "#### Outer\n\n100. Item\n\n     ### Inner");
+  }
 });
 
 test("legacy normalized conversations without a style record keep heading labels", () => {

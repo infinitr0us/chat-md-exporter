@@ -272,16 +272,38 @@
     return out;
   }
 
+  const CHATGPT_ROLE_SELECTOR = "[data-message-author-role]";
+
   function listChatGptTurns(doc) {
-    const roleNodes = queryAll(doc, "[data-message-author-role]");
-    const nodes = roleNodes.length > 0
-      ? dedupeContained(roleNodes)
-      : queryAll(doc, "article, [data-testid^='conversation-turn-']");
-    return nodes.map((node) => ({
-      node,
-      role: roleNodes.length > 0 ? node.getAttribute("data-message-author-role") || null : inferRole(node),
-      signature: stableSignature(node, "msg") || textSignature(node, "msg"),
-    })).filter((turn) => turn.signature);
+    const roleNodes = queryAll(doc, CHATGPT_ROLE_SELECTOR);
+    if (roleNodes.length === 0) {
+      return queryAll(doc, "article, [data-testid^='conversation-turn-']").map((node) => ({
+        node,
+        role: inferRole(node),
+        signature: stableSignature(node, "msg") || textSignature(node, "msg"),
+      })).filter((turn) => turn.signature);
+    }
+    // A role node inside another is part of that message. Checking ancestors
+    // keeps this linear: the collector lists turns on every scroll pass, and a
+    // long ChatGPT chat keeps all its turns in the DOM.
+    return roleNodes
+      .filter((node) => !(node.parentElement && closestWithin(node.parentElement, CHATGPT_ROLE_SELECTOR, null)))
+      .map((node) => ({
+        node,
+        role: node.getAttribute("data-message-author-role") || null,
+        signature: stableSignature(node, "msg") || innerStableSignature(node) || textSignature(node, "msg"),
+      }))
+      .filter((turn) => turn.signature);
+  }
+
+  // A wrapper without an id that holds exactly one identified message is that
+  // message. Without its id, a wrapper reused for the next message would look
+  // like one message still streaming, and the collector would overwrite it.
+  function innerStableSignature(node) {
+    const identified = queryAll(node, CHATGPT_ROLE_SELECTOR)
+      .map((inner) => stableSignature(inner, "msg"))
+      .filter(Boolean);
+    return identified.length === 1 ? identified[0] : "";
   }
 
   function refineChatGptMessage(node, role) {
@@ -290,7 +312,9 @@
 
   function listClaudeTurns(doc) {
     const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
-    if (pairs.length > 0) {
+    // An empty or placeholder wrapper must not hide a flat layout's messages:
+    // use the pairs only when one of them holds a message splitClaudeTurn reads.
+    if (pairs.some((node) => queryOne(node, CLAUDE_PAIR_MESSAGE_SELECTOR))) {
       return pairs.map((node) => ({
         node,
         role: "turn-pair",
@@ -328,6 +352,8 @@
     "[data-testid^='conversation-turn-']",
     "[data-testid='turn']",
   ].join(", ");
+  const CLAUDE_PAIR_MESSAGE_SELECTOR =
+    "[data-testid='user-message'], .font-user-message, .font-claude-response, [data-is-streaming]";
 
   // Shared by the live and snapshot paths. File attachments render as chips next
   // to (not inside) the user bubble, so collect them from the turn container.
@@ -1658,11 +1684,12 @@
     return `${"#".repeat(safeLevel)} ${cleanInline(text)}`;
   }
 
+  // With bold labels the only heading above a message is the title.
   function normalizeMessageHeadings(markdown, boldTurnLabels) {
-    return normalizeMarkdownHeadingLevels(markdown, boldTurnLabels ? 1 : TURN_HEADING_LEVEL, boldTurnLabels);
+    return normalizeMarkdownHeadingLevels(markdown, boldTurnLabels ? 1 : TURN_HEADING_LEVEL);
   }
 
-  function normalizeMarkdownHeadingLevels(markdown, parentHeadingLevel, rebase = false) {
+  function normalizeMarkdownHeadingLevels(markdown, parentHeadingLevel) {
     const text = String(markdown || "");
     let shallowestLevel = MARKDOWN_MAX_HEADING_LEVEL + 1;
 
@@ -1682,9 +1709,9 @@
       0,
       Math.min(MARKDOWN_MAX_HEADING_LEVEL - 1, Number(parentHeadingLevel) || 0),
     );
-    // Bold labels free the levels below the title even when content starts deep.
-    const difference = safeParentLevel + 1 - shallowestLevel;
-    const offset = rebase ? difference : Math.max(0, difference);
+    // Headings are only ever shifted down: the line scan misses headings deep in
+    // list items, and lifting the ones it finds could put them above those.
+    const offset = Math.max(0, safeParentLevel + 1 - shallowestLevel);
     if (offset === 0) {
       return text;
     }
@@ -1925,13 +1952,16 @@
 
   function snapshotFingerprint(node) {
     const text = String((node && node.textContent) || "");
-    const media = queryAll(node, "img")
+    // The turn node itself counts too (a turn can be a bare <img>), as it does
+    // for textSignature; otherwise a changed root source keeps a stale clone.
+    const withRoot = (selector) => [node, ...queryAll(node, selector)].filter((element) => matchesSelector(element, selector));
+    const media = withRoot("img")
       .map((image) => [attr(image, "src"), attr(image, "data-src"), attr(image, "alt")].join("\u0000"))
       .join("\u0001");
     // Math-source attributes (Gemini's data-math et al.) can be hydrated after the
     // first capture pass without changing the rendered text. Hash them too, or the
     // registry keeps a stale clone and the export loses the recovered TeX source.
-    const math = queryAll(node, "[data-latex], [data-tex], [data-math], [data-math-source]")
+    const math = withRoot("[data-latex], [data-tex], [data-math], [data-math-source]")
       .map((el) => [attr(el, "data-latex"), attr(el, "data-tex"), attr(el, "data-math"), attr(el, "data-math-source")].join("\u0000"))
       .join("\u0001");
     return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}`;

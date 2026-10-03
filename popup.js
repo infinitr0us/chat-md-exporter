@@ -19,7 +19,9 @@
   const progressListener = (message) => {
     if (!message || message.kind !== "export-progress" || !message.info) return;
     const { snapshotCount, passes, phase } = message.info;
-    if (phase === "finalize") {
+    if (phase === "saving") {
+      setStatus("Waiting for you to choose where to save the file.");
+    } else if (phase === "finalize") {
       setStatus(`Finalizing — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
     } else {
       setStatus(`Scanning conversation — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"} (pass ${passes}).`);
@@ -51,8 +53,15 @@
       try {
         response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id });
       } catch (error) {
-        if (/message (?:port|channel) closed|receiving end does not exist/i.test(String(error && error.message))) {
+        const text = String(error && error.message);
+        // The worker stopped while the export was under way.
+        if (/message (?:port|channel) closed/i.test(text)) {
           setStatus("The export may still be in Chrome's downloads. Check there for its status.");
+          return;
+        }
+        // Nothing received the request, so no export started.
+        if (/receiving end does not exist/i.test(text)) {
+          setStatus("The export could not start because the extension did not respond. Try again, or reload the extension at chrome://extensions.");
           return;
         }
         throw error;
