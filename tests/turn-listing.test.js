@@ -271,3 +271,41 @@ test("the collector refreshes a turn whose root image changes source", async (t)
     { role: "User", markdown: "![pic](https://example.com/final.png)" },
   ]);
 });
+
+test("a Claude wrapper whose message node is empty does not hide the flat layout's messages", (t) => {
+  const document = documentFor(t,
+    `<div data-testid="turn"><div data-is-streaming="true"></div></div>` +
+      `<div data-testid="user-message">Question</div><div data-is-streaming="false"><p>Answer</p></div>`,
+    "claude",
+  );
+  assertParity(document, {}, [{ role: "User", markdown: "Question" }, { role: "Assistant", markdown: "Answer" }]);
+});
+
+test("a ChatGPT wrapper whose nested role nodes repeat one id is listed under that id", (t) => {
+  const document = documentFor(t,
+    `<div data-message-author-role="assistant"><div data-message-author-role="assistant" data-message-id="a1">` +
+      `<div data-message-author-role="assistant" data-message-id="a1"><p>First answer</p></div></div></div>`,
+  );
+  const turns = assertParity(document, {}, [{ role: "Assistant", markdown: "First answer" }]);
+  assert.deepEqual(turns.map((turn) => turn.signature), ["msg:id:a1"]);
+});
+
+test("the collector refreshes a turn whose image title changes", async (t) => {
+  const document = documentFor(t,
+    `<main><div data-message-author-role="user" data-message-id="u">` +
+      `<img id="pic" src="https://example.com/cat.png" alt="cat" title="preview"></div></main>`,
+  );
+  const scroller = staticScroller(document);
+  let calls = 0;
+  const collected = await collect(document, {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      scroller.scrollTop = top;
+      calls += 1;
+      if (calls === 2) document.getElementById("pic").setAttribute("title", "final");
+    },
+  });
+  assert.deepEqual(exporter.extractConversation(document, { snapshots: collected.snapshots }).messages, [
+    { role: "User", markdown: `![cat](https://example.com/cat.png "final")` },
+  ]);
+});

@@ -300,10 +300,10 @@
   // message. Without its id, a wrapper reused for the next message would look
   // like one message still streaming, and the collector would overwrite it.
   function innerStableSignature(node) {
-    const identified = queryAll(node, CHATGPT_ROLE_SELECTOR)
+    const identified = new Set(queryAll(node, CHATGPT_ROLE_SELECTOR)
       .map((inner) => stableSignature(inner, "msg"))
-      .filter(Boolean);
-    return identified.length === 1 ? identified[0] : "";
+      .filter(Boolean));
+    return identified.size === 1 ? [...identified][0] : "";
   }
 
   function refineChatGptMessage(node, role) {
@@ -313,8 +313,12 @@
   function listClaudeTurns(doc) {
     const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
     // An empty or placeholder wrapper must not hide a flat layout's messages:
-    // use the pairs only when one of them holds a message splitClaudeTurn reads.
-    if (pairs.some((node) => queryOne(node, CLAUDE_PAIR_MESSAGE_SELECTOR))) {
+    // use the pairs only when one of them yields a message with content (an
+    // empty reply node is a placeholder). `some` stops at the first such pair,
+    // so a real pair layout pays for one split per listing.
+    const yieldsContent = (pair) =>
+      splitClaudeTurn(pair).some((message) => (message.nodes || [message.node]).some(hasSubstantiveContent));
+    if (pairs.some(yieldsContent)) {
       return pairs.map((node) => ({
         node,
         role: "turn-pair",
@@ -352,8 +356,6 @@
     "[data-testid^='conversation-turn-']",
     "[data-testid='turn']",
   ].join(", ");
-  const CLAUDE_PAIR_MESSAGE_SELECTOR =
-    "[data-testid='user-message'], .font-user-message, .font-claude-response, [data-is-streaming]";
 
   // Shared by the live and snapshot paths. File attachments render as chips next
   // to (not inside) the user bubble, so collect them from the turn container.
@@ -1956,7 +1958,8 @@
     // for textSignature; otherwise a changed root source keeps a stale clone.
     const withRoot = (selector) => [node, ...queryAll(node, selector)].filter((element) => matchesSelector(element, selector));
     const media = withRoot("img")
-      .map((image) => [attr(image, "src"), attr(image, "data-src"), attr(image, "alt")].join("\u0000"))
+      // Every attribute renderImage emits, or a change to it keeps a stale clone.
+      .map((image) => [attr(image, "src"), attr(image, "data-src"), attr(image, "alt"), attr(image, "title")].join("\u0000"))
       .join("\u0001");
     // Math-source attributes (Gemini's data-math et al.) can be hydrated after the
     // first capture pass without changing the rendered text. Hash them too, or the
