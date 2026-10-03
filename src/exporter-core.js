@@ -114,7 +114,7 @@
   // ("\" + newline) at the end, so a break at a block's edge can be dropped
   // without confusing it with a literal trailing backslash in the text.
   const HARD_BREAK = "\u0002";
-  const CORE_VERSION = 4;
+  const CORE_VERSION = 5;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -1352,12 +1352,16 @@
     // Prefer an explicit code-block parent's sticky header; fall back to any sticky
     // descendant only when its text is short enough to plausibly be a language label.
     // Gemini instead labels blocks via a .code-block-decoration header that also
-    // contains "Copy code"/"Download code" button text — strip that before judging.
+    // contains controls whose localized text is not part of the language label.
     const containers = collectCodeBlockAncestors(blockNode);
     for (const container of containers) {
       const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration']");
       if (!header) continue;
-      const raw = String(header.textContent || "")
+      const label = header.cloneNode(true);
+      for (const control of queryAll(label, "button, [role='button'], a, [role='link'], input, select, textarea, summary, [role='menuitem'], [role='checkbox'], [role='switch']")) {
+        control.remove();
+      }
+      const raw = String(label.textContent || "")
         .replace(/\s*(?:copy|download)\s+code\s*/gi, " ")
         .trim();
       if (raw.length === 0 || raw.length > 24) continue;

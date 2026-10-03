@@ -175,6 +175,41 @@ test("a header label naming the code block's language is not exported as text", 
   assert.equal(markdown, "```bash\necho hi\n```\n\nbash is a shell.");
 });
 
+for (const copyLabel of ["Code kopieren", "Copier le code", "复制代码", "コードをコピーする", "Copy code"]) {
+  for (const position of ["none", "before", "after"]) {
+    test(`code header ignores ${copyLabel} with language ${position} the button`, () => {
+      const button = `<button><span>${copyLabel}</span></button>`;
+      const header = position === "none" ? button : position === "before" ? `Python ${button}` : `${button} Python`;
+      const markdown = renderAssistant(`<pre><div class="sticky">${header}</div><code>print(1)</code></pre>`);
+      assert.equal(markdown, `\`\`\`${position === "none" ? "" : "python"}\nprint(1)\n\`\`\``);
+    });
+  }
+}
+
+test("Gemini code decoration ignores controls and keeps its language label", () => {
+  const conversation = extract(
+    `<div class="conversation-container"><model-response><div class="markdown"><code-block>` +
+      `<div class="code-block-decoration"><span role="button">Copier le code</span> Python <a href="#">Télécharger</a>` +
+      `<select><option>Code kopieren</option></select></div><pre><code>print(1)</code></pre>` +
+      `</code-block></div></model-response></div>`,
+    "https://gemini.google.com/app/code",
+  );
+  assert.equal(conversation.messages[0].markdown, "```python\nprint(1)\n```");
+});
+
+test("code headers retain the English fallback, plausibility limit, and next detection strategy", () => {
+  assert.equal(
+    renderAssistant(`<pre><div class="sticky">Copy code Python Download code</div><code>print(1)</code></pre>`),
+    "```python\nprint(1)\n```",
+  );
+  for (const header of ["<button>复制代码</button>", "This header is too long to name a language"]) {
+    assert.equal(
+      renderAssistant(`<div><span class="code-language">Ruby</span><pre><div class="sticky">${header}</div><code>puts 1</code></pre></div>`),
+      "```ruby\nputs 1\n```",
+    );
+  }
+});
+
 test("flattened math fallback drops zero-width KaTeX struts", () => {
   const conversation = extract(
     `<div class="chat-content-item chat-content-item-assistant" data-archer-id="k3"><div class="segment-content-box"><div class="markdown-container"><div class="markdown"><div class="paragraph"><span class="katex">x\u200Bk\u200B=1</span></div></div></div></div></div>`,
