@@ -61,6 +61,14 @@ npm run scan -- "_examples/kimi/Kimi.html"
 The raw sweeps (emails, bearer tokens, avatar URLs) gate the exit code; the DOM
 sections list sidebar titles and identity elements for manual review.
 
+The scan does not catch everything. ChatGPT's embedded page state also carries your
+account name, account and user ids, your IP address, and the titles of your other chats
+(next to their conversation ids), none of which the scan reports; search the capture for
+them by hand.
+
+Save captures as **Webpage, Complete**. "Webpage, HTML only" stores the page as the
+server first sent it, before the conversation loaded, so it contains no messages.
+
 ## Coding conventions
 
 - Keep the extension **dependency-free at runtime** and preserve the no-build setup.

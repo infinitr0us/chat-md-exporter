@@ -20,7 +20,7 @@ A self-contained Manifest V3 extension that exports the current ChatGPT, Claude,
 | Role inference fallback | Silent `index % 2` coin flip. | Alternation-by-previous-role with a visible warning in the export. Per-attribute role detection (no Tailwind class-fragment false positives). |
 | Round grouping | New round on every `User` (mis-groups assistant-leading or `U/U/A` patterns). | New round only when a `User` follows an Assistant. System/Tool messages stick to the current round. |
 | Heading hierarchy | Source heading levels can escape their exported turn. | By default, headings are shifted beneath each turn heading and clamped at level 6. Optional bold round and role labels leave levels 2 to 6 to the content, so its headings keep their own levels (only an `h1` moves down, to level 2). Code is held as an opaque placeholder until the end, so heading shifts and cleanup never touch code, even inside nested lists or blockquotes. |
-| Reasoning / tool blocks | Implicitly excluded by Claude DOM walk; brittle. | Default-strip of known reasoning containers (Kimi, DeepSeek, Gemini, and generic `thinking`/`reasoning`/`tool-call` hooks), with a per-user "Include thinking blocks" option. Only reasoning present in the page can be exported; when the option is on but none is found (collapsed Claude panels, Gemini), the export says so. |
+| Reasoning / tool blocks | Implicitly excluded by Claude DOM walk; brittle. | Default-strip of known reasoning containers (Kimi, DeepSeek, Gemini, ChatGPT's agent activity steps, Claude's turn status panel, and generic `thinking`/`reasoning`/`tool-call` hooks), with a per-user "Include thinking blocks" option. Only reasoning present in the page can be exported; when the option is on but none is found (collapsed Claude panels, Gemini), the export says so. |
 | UI affordance stripping | Broad: `button`, `svg`, `form`, `input`, English `aria-label*='Copy'` etc. — would silently strip assistant-authored content. | Scoped: only strips interactive elements nested inside known UI containers (`[class*='message-actions']`, `[class*='copy-button']`, ...), so assistant-authored buttons/forms in normal content survive. |
 | Visual code unwrap | Unbounded character-by-character Range measurement. | Capped at 4000 chars; probes at word boundaries + fixed intervals and binary-searches between probes — dramatically fewer `getClientRects()` calls. |
 | Code-fence indentation | `cleanMessageMarkdown` stripped leading whitespace inside code blocks. | Fenced code blocks are protected from the message-level whitespace cleanup; nested list content is indented to the marker width (`1.` → 3 spaces) so it stays inside its item. |
@@ -48,7 +48,7 @@ To update, replace the folder and click the reload icon on the extension card.
 
 ## Use
 
-Open a single ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation in Chrome 116 or newer, click the extension icon, then click **Export Markdown**. The background service worker drives the whole export — injecting the extractor, scrolling the conversation, and starting the download — so closing the popup mid-scan cannot abort it. Progress is streamed to the popup while it is open. If the scan stops before reaching the end of the conversation, the export is flagged with a truncation warning instead of silently dropping messages, and exporting while a reply is still being generated is flagged too.
+Open a single ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation in Chrome 116 or newer, click the extension icon, then click **Export Markdown**. ChatGPT temporary chats and Claude incognito chats export like any other conversation. The background service worker drives the whole export — injecting the extractor, scrolling the conversation, and starting the download — so closing the popup mid-scan cannot abort it. Progress is streamed to the popup while it is open. If the scan stops before reaching the end of the conversation, the export is flagged with a truncation warning instead of silently dropping messages, and exporting while a reply is still being generated is flagged too.
 
 User prompts are exported verbatim — line breaks, indentation, and any Markdown you typed are kept as written (an unclosed code fence is closed so it cannot swallow later turns). Assistant replies are converted from the rendered page, with literal characters such as `*`, `<div>`, or a leading `#` escaped so they display exactly as they did on the site.
 
@@ -96,16 +96,20 @@ chat-md-exporter-v2/
     ├── exporter-core.test.js
     ├── options-defaults.test.js
     ├── rendering.test.js         # Markdown fidelity regressions
+    ├── layouts-2026-10.test.js   # ChatGPT and Claude layouts of 2026-10
     └── fixtures/                 # synthetic per-site DOMs for the integration tests
         ├── chatgpt-sample.html
+        ├── chatgpt-2026-10-sample.html
         ├── claude-sample.html
+        ├── claude-2026-10-sample.html
         ├── deepseek-sample.html
         ├── gemini-sample.html
         └── kimi-sample.html
 ```
 
 The integration tests run against small synthetic fixtures (invented demo content in
-realistic per-site DOMs) for ChatGPT, Claude, Kimi, DeepSeek, and Gemini. To exercise the
+realistic per-site DOMs) for ChatGPT, Claude, Kimi, DeepSeek, and Gemini; ChatGPT and Claude
+each have a second fixture in the layout they switched to in October 2026. To exercise the
 extractor against a real Claude transcript locally, save one (any `.html` name) into
 `_examples/claude/` — that directory is git-ignored and the corresponding test skips
 automatically when no capture is present.

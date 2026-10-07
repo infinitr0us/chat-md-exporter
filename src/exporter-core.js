@@ -48,6 +48,23 @@
     ".markdown-preview-content",
     // Gemini screen-reader-only labels ("You said" / "Gemini said").
     ".cdk-visually-hidden",
+    // ChatGPT and Claude screen-reader-only turn labels ("You said:", "ChatGPT
+    // said:", "Claude responded: …"). Rendered Markdown never puts a class on a
+    // heading, so only page chrome matches.
+    "h1.sr-only",
+    "h2.sr-only",
+    "h3.sr-only",
+    "h4.sr-only",
+    "h5.sr-only",
+    "h6.sr-only",
+    // Screen-reader copies of status text (Claude repeats each status label in one).
+    ".sr-only[role='status']",
+    // ChatGPT marks the UI inside a message that its own Copy leaves out (code
+    // block headers, link icons).
+    "[data-markdown-copy='exclude']",
+    // Claude icons (e.g. the code block's Copy button) are icon-font glyphs:
+    // private-use characters that would leak into the text as junk.
+    "[data-cds='Icon']",
   ];
 
   // Thinking/tool-call/reasoning blocks. Stripped by default; preserved when the
@@ -66,6 +83,13 @@
     ".thinking-container",
     ".ds-think-content",
     "thinking-overlay",
+    // ChatGPT's agent activity ("Worked for 50s", "Analyzed" code runs): only the
+    // header of each step has a hook. isRemovableNode strips the whole step
+    // (isChatGptActivityStep); matching the header here also counts the step as
+    // a thinking block when it is exported.
+    "[class*='group/activity-header']",
+    // Claude's turn status panel ("Searched the web, read 2 pages" and its steps).
+    "[data-cds='TurnStatus']",
   ];
 
   // Generic interactive elements are only stripped when they sit inside a known UI
@@ -80,6 +104,8 @@
     "[class*='regenerate']",
     "[data-testid*='message-actions']",
     "[data-testid*='message-toolbar']",
+    // ChatGPT's Copy / Edit message buttons under a prompt.
+    "[class*='turn-action-controls']",
   ];
 
   const UI_AFFORDANCE_ELEMENT_TAGS = new Set([
@@ -114,7 +140,7 @@
   // ("\" + newline) at the end, so a break at a block's edge can be dropped
   // without confusing it with a literal trailing backslash in the text.
   const HARD_BREAK = "\u0002";
-  const CORE_VERSION = 5;
+  const CORE_VERSION = 6;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -274,9 +300,23 @@
 
   const CHATGPT_ROLE_SELECTOR = "[data-message-author-role]";
 
+  // ChatGPT layout of 2026-10 (regular and temporary chats): no role attribute.
+  // Each round is one [data-turn-key] block, keyed by the prompt's message id,
+  // that holds the prompt, the agent activity, and the reply.
+  const CHATGPT_ROUND_SELECTOR = "[data-turn-key]";
+  const CHATGPT_USER_UNIT_SELECTOR = "[data-chatgpt-search-unit-key$=':user']";
+  const CHATGPT_USER_BUBBLE_SELECTOR = "[data-user-message-bubble]";
+  const CHATGPT_ASSISTANT_UNIT_SELECTOR = "[data-chatgpt-search-unit-key$=':assistant']";
+  const CHATGPT_REPLY_SELECTOR = "[data-markdown-text-style]";
+  const CHATGPT_ACTIVITY_HEADER_SELECTOR = "[class*='group/activity-header']";
+
   function listChatGptTurns(doc) {
     const roleNodes = queryAll(doc, CHATGPT_ROLE_SELECTOR);
     if (roleNodes.length === 0) {
+      const rounds = listChatGptRounds(doc);
+      if (rounds.length > 0) {
+        return rounds;
+      }
       return queryAll(doc, "article, [data-testid^='conversation-turn-']").map((node) => ({
         node,
         role: inferRole(node),
@@ -310,6 +350,90 @@
     return [{ node, role: role || null }];
   }
 
+  function listChatGptRounds(doc) {
+    const contentSelector = [
+      CHATGPT_USER_UNIT_SELECTOR,
+      CHATGPT_USER_BUBBLE_SELECTOR,
+      CHATGPT_ASSISTANT_UNIT_SELECTOR,
+      CHATGPT_REPLY_SELECTOR,
+    ].join(", ");
+    return queryAll(doc, CHATGPT_ROUND_SELECTOR)
+      .filter((node) => !(node.parentElement && closestWithin(node.parentElement, CHATGPT_ROUND_SELECTOR, null)))
+      .filter((node) => queryOne(node, contentSelector))
+      .map((node) => {
+        const key = attr(node, "data-turn-key").trim();
+        return {
+          node,
+          role: "turn-pair",
+          signature: key ? `pair:id:${key}` : textSignature(node, "pair"),
+        };
+      })
+      .filter((turn) => turn.signature);
+  }
+
+  function refineChatGptTurn(node, role, renderOptions = {}) {
+    return role === "turn-pair" ? splitChatGptRound(node, renderOptions) : refineChatGptMessage(node, role);
+  }
+
+  function splitChatGptRound(container, renderOptions = {}) {
+    const messages = [];
+    // The whole prompt unit, not just the bubble, so content shown beside the
+    // bubble (attachments) is kept; its Copy / Edit buttons carry no text.
+    const userUnits = dedupeContained(queryAll(container, CHATGPT_USER_UNIT_SELECTOR));
+    const userNodes = userUnits.length > 0 ? userUnits : dedupeContained(queryAll(container, CHATGPT_USER_BUBBLE_SELECTOR));
+    if (userNodes.length > 0) {
+      messages.push({ nodes: userNodes, role: "user" });
+    }
+
+    const segments = [];
+    if (renderOptions.includeThinking) {
+      segments.push(...listChatGptActivitySteps(container));
+    }
+    // The whole reply unit, so content beside the Markdown body (a generated
+    // image, a file card) is kept; without units, the Markdown bodies. A body
+    // inside an activity step is part of that step, not the reply.
+    const units = dedupeContained(queryAll(container, CHATGPT_ASSISTANT_UNIT_SELECTOR));
+    const replies = units.length > 0
+      ? units
+      : dedupeContained(queryAll(container, CHATGPT_REPLY_SELECTOR)).filter((node) => !isInChatGptActivityStep(node, container));
+    segments.push(...replies.filter(hasSubstantiveContent));
+    if (segments.length > 0) {
+      messages.push({ nodes: dedupeContained(uniqueNodes(segments)).sort(compareNodePosition), role: "assistant" });
+    }
+    return messages;
+  }
+
+  // An activity step is the element holding a step header and its panel; only
+  // the header has a hook, so recognise the step by that child.
+  function isChatGptActivityStep(node) {
+    return directChildren(node).some((child) => matchesSelector(child, CHATGPT_ACTIVITY_HEADER_SELECTOR));
+  }
+
+  function isInChatGptActivityStep(node, boundary) {
+    for (let current = node.parentElement; current && current !== boundary; current = current.parentElement) {
+      if (isChatGptActivityStep(current)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // One activity step is a header ("Analyzed") followed by its panel (the code
+  // that ran and its result). A step showing only its header is collapsed, and
+  // the label alone is not worth exporting.
+  function listChatGptActivitySteps(container) {
+    const outside = [CHATGPT_USER_UNIT_SELECTOR, CHATGPT_ASSISTANT_UNIT_SELECTOR, CHATGPT_REPLY_SELECTOR].join(", ");
+    const steps = queryAll(container, CHATGPT_ACTIVITY_HEADER_SELECTOR)
+      .filter((header) => !closestWithin(header, outside, container))
+      .map((header) => header.parentElement)
+      .filter((step) => step && step !== container && contains(container, step))
+      .filter((step) => {
+        const header = directChildren(step).find((child) => matchesSelector(child, CHATGPT_ACTIVITY_HEADER_SELECTOR));
+        return header && cleanInline(step.textContent).length > cleanInline(header.textContent).length;
+      });
+    return dedupeContained(uniqueNodes(steps));
+  }
+
   function listClaudeTurns(doc) {
     const pairs = uniqueNodes(queryAll(doc, CLAUDE_TURN_PAIR_SELECTORS));
     // An empty or placeholder wrapper must not hide a flat layout's messages:
@@ -322,7 +446,7 @@
       return pairs.map((node) => ({
         node,
         role: "turn-pair",
-        signature: textSignature(node, "pair"),
+        signature: claudeTurnKeySignature(node) || textSignature(node, "pair"),
       })).filter((turn) => turn.signature);
     }
 
@@ -334,7 +458,8 @@
     addCandidates(candidates, queryAll(doc, ".font-claude-message"), "assistant");
     addCandidates(
       candidates,
-      queryAll(doc, "[data-testid*='message']"),
+      // Buttons such as user-message-edit / user-message-retry are controls, not messages.
+      queryAll(doc, "[data-testid*='message']").filter((node) => !matchesSelector(node, "button, [role='button']")),
       null,
       (node) => inferRole(node),
     );
@@ -355,7 +480,18 @@
     "[data-testid='conversation-turn']",
     "[data-testid^='conversation-turn-']",
     "[data-testid='turn']",
+    // Layout of 2026-10: one transcript row per message rather than per pair;
+    // splitClaudeTurn yields the single message such a row holds.
+    "[data-testid='transcript-row']",
   ].join(", ");
+
+  // Rows of the 2026-10 layout carry the message id as data-turn-key (the reply's
+  // key is the prompt's plus "-hub-reply"), which outlives re-renders.
+  function claudeTurnKeySignature(node) {
+    const keyed = matchesSelector(node, "[data-turn-key]") ? node : queryOne(node, "[data-turn-key]");
+    const key = attr(keyed, "data-turn-key").trim();
+    return key ? `pair:id:${key}` : "";
+  }
 
   // Shared by the live and snapshot paths. File attachments render as chips next
   // to (not inside) the user bubble, so collect them from the turn container.
@@ -537,7 +673,7 @@
   }
 
   const SITE_ADAPTERS = {
-    chatgpt: { listTurns: listChatGptTurns, refine: refineChatGptMessage },
+    chatgpt: { listTurns: listChatGptTurns, refine: refineChatGptTurn },
     claude: { listTurns: listClaudeTurns, refine: refineClaudeMessage },
     kimi: { listTurns: listKimiTurns, refine: refineKimiMessage },
     deepseek: { listTurns: listDeepseekTurns, refine: refineDeepseekMessage },
@@ -759,6 +895,18 @@
     if (matchesSelector(node, CLAUDE_ARTIFACT_SELECTOR)) {
       return renderClaudeArtifact(node);
     }
+    // ChatGPT (2026-10 layout) renders fenced code as a block holding a header
+    // (language label and Copy button) and a bare <code>, with no <pre>.
+    if (matchesSelector(node, CHATGPT_CODE_BLOCK_SELECTOR)) {
+      return renderCodeBlock(node, state);
+    }
+    if (matchesSelector(node, CHATGPT_CITATION_SELECTOR)) {
+      return renderCitationChip(node);
+    }
+    if (matchesSelector(node, CLAUDE_STATUS_DETAIL_SELECTOR)) {
+      const detail = cleanInline(renderChildren(node, state));
+      return detail ? `: ${detail}` : "";
+    }
     switch (tag) {
       case "br":
         if (state.preserveWhitespace) return "\n";
@@ -878,6 +1026,27 @@
       return trimmed ? `${trimmed}\n\n` : "";
     }
     return block(text);
+  }
+
+  const CHATGPT_CODE_BLOCK_SELECTOR = "[data-markdown-copy='code-block']";
+  const CHATGPT_CITATION_SELECTOR = "[data-testid='chatgpt-citation']";
+  // A Claude status step shows a label ("Searched the web") and, beside it, a
+  // detail (the query, or the page it read); keep them apart in the text.
+  const CLAUDE_STATUS_DETAIL_SELECTOR = "[data-cds='TurnStatus'] [id$='-meta']";
+
+  // A source chip: favicon, source name, and a hidden "+N" count of further
+  // sources. Only the name and the link are content.
+  function renderCitationChip(node) {
+    const label = node.cloneNode(true);
+    for (const decoration of queryAll(label, "img, svg, [aria-hidden='true']")) {
+      decoration.remove();
+    }
+    const name = cleanInline(label.textContent || "");
+    const href = resolveUrl(node, "href");
+    if (!href || /^javascript:/i.test(href)) {
+      return name ? escapeMarkdownText(name, () => false) : "";
+    }
+    return `[${escapeLinkLabel(name || href)}](${formatLinkDestination(href)})`;
   }
 
   function renderClaudeArtifact(node) {
@@ -1057,7 +1226,8 @@
 
   function isDisplayMath(node) {
     const type = attr(node, "type").toLowerCase();
-    const displayAttr = attr(node, "data-display").toLowerCase();
+    // data-math-display: ChatGPT's wrapper around the KaTeX of each equation.
+    const displayAttr = firstNonEmpty(attr(node, "data-display"), attr(node, "data-math-display")).toLowerCase();
     const className = String(node.className || "").toLowerCase();
     if (displayAttr === "true" || type.includes("mode=display")) {
       return true;
@@ -1357,11 +1527,12 @@
   function findHeaderCodeLanguageLabel(blockNode) {
     // Prefer an explicit code-block parent's sticky header; fall back to any sticky
     // descendant only when its text is short enough to plausibly be a language label.
-    // Gemini instead labels blocks via a .code-block-decoration header that also
-    // contains controls whose localized text is not part of the language label.
+    // Gemini instead labels blocks via a .code-block-decoration header, and ChatGPT
+    // via a [data-markdown-copy='exclude'] header; both also contain controls whose
+    // localized text is not part of the language label.
     const containers = collectCodeBlockAncestors(blockNode);
     for (const container of containers) {
-      const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration']");
+      const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration'], [data-markdown-copy='exclude']");
       if (!header) continue;
       const label = header.cloneNode(true);
       for (const control of queryAll(label, "button, [role='button'], a, [role='link'], input, select, textarea, summary, [role='menuitem'], [role='checkbox'], [role='switch']")) {
@@ -1964,10 +2135,18 @@
     // Math-source attributes (Gemini's data-math et al.) can be hydrated after the
     // first capture pass without changing the rendered text. Hash them too, or the
     // registry keeps a stale clone and the export loses the recovered TeX source.
+    // The display flags decide between $…$ and a $$ block (ChatGPT's wrapper sets
+    // data-math-display), so a flag flipped with the same TeX must refresh too.
     const math = withRoot("[data-latex], [data-tex], [data-math], [data-math-source]")
-      .map((el) => [attr(el, "data-latex"), attr(el, "data-tex"), attr(el, "data-math"), attr(el, "data-math-source")].join("\u0000"))
+      .map((el) => [
+        attr(el, "data-latex"), attr(el, "data-tex"), attr(el, "data-math"), attr(el, "data-math-source"),
+        attr(el, "data-display"), attr(el, "data-math-display"),
+      ].join("\u0000"))
       .join("\u0001");
-    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}`;
+    // Link destinations are exported but not part of the text (a citation chip
+    // can get its final URL after it first renders).
+    const links = withRoot("a[href]").map((link) => attr(link, "href")).join("\u0001");
+    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}`;
   }
 
   async function collectVirtualizedConversation(options = {}) {
@@ -2521,6 +2700,11 @@
     }
     const includeThinking = !!(state && state.includeThinking);
     if (!includeThinking && THINKING_REMOVABLE_SELECTORS.some((selector) => matchesSelector(node, selector))) {
+      return true;
+    }
+    // A ChatGPT activity step has no hook of its own (see isChatGptActivityStep);
+    // its header alone matches the list above, which would leave the panel.
+    if (!includeThinking && isChatGptActivityStep(node)) {
       return true;
     }
     const tag = (node && node.localName ? node.localName : "").toLowerCase();
