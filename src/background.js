@@ -24,7 +24,7 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 6;
+const EXPECTED_CORE_VERSION = 8;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();

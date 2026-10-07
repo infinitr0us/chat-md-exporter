@@ -414,3 +414,101 @@ test("integration: sanitized Claude fixture exports attachments, artifacts, stru
 
   dom.window.close();
 });
+
+// ChatGPT's thread (2026-10) is a flex-direction: column-reverse scroller:
+// scrollTop is 0 at the bottom and negative above it. Read as a normal scroller,
+// "scroll to 0" lands at the bottom and the scan never reaches the top or detects
+// the end, so it spins until its pass budget runs out.
+// Rounds of 400px in a 400px viewport; only the round in view is mounted, as in
+// a virtualized list. The thread's direction can be flipped mid-scan, the way a
+// responsive layout could switch to or from column-reverse.
+function virtualThread(t, { reversed: startReversed = true, styled = true, rounds = 3, raw: startRaw = 0 } = {}) {
+  const round = (i) =>
+    `<div data-turn-key="key-${i}"><div data-chatgpt-search-unit-key="r${i}:0:user"><div data-user-message-bubble>Q${i}</div></div>` +
+    `<div data-chatgpt-search-unit-key="r${i}:2:assistant"><div data-markdown-text-style="assistant-message"><p>A${i}</p></div></div></div>`;
+  const dom = new JSDOM(`<main><div id="thread" class="overflow-y-auto flex"><div id="rows"></div></div></main>`, {
+    url: "https://chatgpt.com/c/reversed",
+  });
+  t.after(() => dom.window.close());
+  const document = dom.window.document;
+  const thread = document.getElementById("thread");
+  const rows = document.getElementById("rows");
+  const range = rounds * 400 - 400;
+  let reversed = startReversed;
+  let raw = startRaw;
+  let mounted = -1;
+  const mount = () => {
+    const index = Math.min(rounds - 1, Math.floor((raw + (reversed ? range : 0)) / 400));
+    if (index !== mounted) {
+      mounted = index;
+      rows.innerHTML = round(index);
+    }
+  };
+  // Chrome clamps a reversed scroller to [-range, 0] and a normal one to [0, range].
+  const setRaw = (value) => {
+    const target = Number(value) || 0;
+    raw = reversed ? Math.min(0, Math.max(-range, target)) : Math.max(0, Math.min(range, target));
+    mount();
+  };
+  Object.defineProperty(thread, "scrollHeight", { value: rounds * 400 });
+  Object.defineProperty(thread, "clientHeight", { value: 400 });
+  Object.defineProperty(thread, "scrollTop", { get: () => raw, set: setRaw });
+  thread.scrollTo = ({ top }) => {
+    thread.scrollTop = top;
+  };
+  setRaw(startRaw);
+  const win = { innerHeight: 400, scrollTo() {} };
+  if (styled) {
+    win.getComputedStyle = (element) =>
+      element === thread
+        ? { display: "flex", flexDirection: reversed ? "column-reverse" : "column", overflowY: "auto" }
+        : { display: "block", flexDirection: "row", overflowY: "visible" };
+  }
+  const flip = () => {
+    reversed = !reversed;
+    setRaw(raw);
+  };
+  const expected = Array.from({ length: rounds }, (_, i) => [`Q${i}`, `A${i}`]).flat();
+  return { document, win, flip, expected, position: () => raw };
+}
+
+async function scanThread(document, win, extra = {}) {
+  const collected = await collect(document, win, { restorePosition: true, ...extra });
+  const conversation = exporter.extractConversation(document, { url: "https://chatgpt.com/c/reversed", snapshots: collected.snapshots });
+  return { collected, markdown: conversation.messages.map((m) => m.markdown) };
+}
+
+for (const styled of [true, false]) {
+  test(`a reversed (column-reverse) scroller is scanned from the top to the bottom (${styled ? "detected by style" : "detected by a negative scrollTop"})`, async (t) => {
+    // Styled: the user is at the bottom (scrollTop 0). Unstyled: scrolled up a little.
+    const thread = virtualThread(t, { styled, raw: styled ? 0 : -300 });
+    const start = thread.position();
+    const { collected, markdown } = await scanThread(thread.document, thread.win);
+
+    assert.deepEqual(markdown, thread.expected);
+    assert.equal(collected.stats.truncated, false, "the scan must reach the bottom");
+    assert.equal(collected.stats.settled, true, "the scan must stop on its own, not at the pass budget");
+    assert.ok(collected.stats.passes < 10, `expected a handful of passes, got ${collected.stats.passes}`);
+    assert.equal(thread.position(), start, "the user's scroll position is restored");
+  });
+}
+
+for (const startReversed of [true, false]) {
+  test(`a scroller that switches ${startReversed ? "from" : "to"} column-reverse mid-scan is rescanned from the top`, async (t) => {
+    const thread = virtualThread(t, { reversed: startReversed, rounds: 8, raw: startReversed ? -300 : 300 });
+    let flipped = false;
+    const { collected, markdown } = await scanThread(thread.document, thread.win, {
+      onProgress(info) {
+        if (info.phase === "scroll" && !flipped) {
+          flipped = true;
+          thread.flip();
+        }
+      },
+    });
+
+    assert.ok(flipped, "the direction must have changed during the scan");
+    assert.deepEqual(markdown, thread.expected);
+    assert.equal(collected.stats.truncated, false);
+    assert.equal(collected.stats.settled, true);
+  });
+}

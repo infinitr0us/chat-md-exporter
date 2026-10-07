@@ -140,7 +140,7 @@
   // ("\" + newline) at the end, so a break at a block's edge can be dropped
   // without confusing it with a literal trailing backslash in the text.
   const HARD_BREAK = "\u0002";
-  const CORE_VERSION = 6;
+  const CORE_VERSION = 8;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -2166,6 +2166,24 @@
       };
     }
 
+    // A reversed scroller (ChatGPT's thread is flex-direction: column-reverse)
+    // reports scrollTop 0 at the bottom and negative values above it. The scan
+    // works in distance from the top and converts only when it reads or moves.
+    let reversed = isReversedScroller(win, scroller) === true;
+    const scrollRange = () => Math.max(0, Number(scroller.scrollHeight || 0) - Number(scroller.clientHeight || 0));
+    const position = () => Number(scroller.scrollTop || 0) + (reversed ? scrollRange() : 0);
+    const moveTo = (offset) => scrollTo(win, scroller, reversed ? offset - scrollRange() : offset);
+    // A responsive layout can switch the scroller to or from column-reverse while
+    // the scan runs; positions read the old way are then meaningless.
+    const directionChanged = () => {
+      const now = isReversedScroller(win, scroller);
+      if (now === null || now === reversed) {
+        return false;
+      }
+      reversed = now;
+      return true;
+    };
+
     const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 220;
     const stableSteps = Number.isFinite(options.stableSteps) ? options.stableSteps : 2;
     // Time the top of the history must stay unchanged before scanning down. Sites
@@ -2341,11 +2359,10 @@
 
     const viewport = () => Number(scroller.clientHeight) || Number(win.innerHeight) || 800;
     const step = () => Math.max(120, Math.floor(viewport() * 0.85));
-    const isAtBottom = () =>
-      Number(scroller.scrollTop || 0) + viewport() >= Number(scroller.scrollHeight || 0) - 2;
+    const isAtBottom = () => position() + viewport() >= Number(scroller.scrollHeight || 0) - 2;
 
     try {
-      scrollTo(win, scroller, 0);
+      moveTo(0);
       await delay(delayMs);
       capture();
       report(0, "start");
@@ -2358,8 +2375,8 @@
         let settledFor = 0;
         let lastSignature = `${turnCount}:${scroller.scrollHeight}`;
         for (let waited = 0; waited < maxTopMs && settledFor < topSettleMs; waited += pollMs) {
-          if (Number(scroller.scrollTop || 0) > 2) {
-            scrollTo(win, scroller, 0);
+          if (position() > 2) {
+            moveTo(0);
           }
           await delay(pollMs);
           // Anything new up here is older history: without a mounted neighbour
@@ -2367,7 +2384,7 @@
           capture("up");
           const current = `${turnCount}:${scroller.scrollHeight}`;
           const loading = hasHistoryLoader(doc, scroller);
-          if (current !== lastSignature || loading || Number(scroller.scrollTop || 0) > 2) {
+          if (current !== lastSignature || loading || position() > 2) {
             settledFor = 0;
             lastSignature = current;
             report(0, "history");
@@ -2377,7 +2394,7 @@
         }
         // Timing out while history is still loading must not look complete.
         historySettled = settledFor >= topSettleMs;
-        scrollTo(win, scroller, 0);
+        moveTo(0);
         await delay(delayMs);
         capture("up");
       }
@@ -2399,9 +2416,23 @@
 
       while (passes < budgetFor() && stable < stableSteps) {
         passes += 1;
-        const currentTop = Number(scroller.scrollTop || 0);
+        if (directionChanged()) {
+          // Start over from the top. Anything new there is older history, and
+          // a bottom reached by the old reading proves nothing.
+          moveTo(0);
+          await waitForQuietDom(doc, win, delayMs);
+          capture("up");
+          report(passes, "scroll");
+          stable = 0;
+          reachedBottom = false;
+          lastHeight = Number(scroller.scrollHeight || 0);
+          lastSize = entries.size;
+          lastRevision = revision;
+          continue;
+        }
+        const currentTop = position();
         const totalHeight = Number(scroller.scrollHeight || 0);
-        scrollTo(win, scroller, Math.min(currentTop + step(), totalHeight));
+        moveTo(Math.min(currentTop + step(), totalHeight));
         // Most passes over a fully rendered page change nothing; wait only until
         // the DOM goes quiet (a virtualized list mounting rows keeps it busy).
         await waitForQuietDom(doc, win, delayMs);
@@ -2427,7 +2458,7 @@
 
       // The final jump does not count as reaching the bottom: on a virtualized
       // list it skips every turn between the last pass and the end.
-      scrollTo(win, scroller, Number(scroller.scrollHeight || 0));
+      moveTo(Number(scroller.scrollHeight || 0));
       await delay(delayMs);
       capture();
       report(passes, "finalize");
@@ -2632,8 +2663,10 @@
     );
   }
 
+  // An element scroller takes the target as given: above the bottom of a
+  // reversed scroller it is negative, and the browser clamps it to the range.
   function scrollTo(win, scroller, top) {
-    const target = Math.max(0, Number(top) || 0);
+    const target = Number(top) || 0;
     const ownerDocument = scroller && scroller.ownerDocument;
     const isDocumentScroller =
       !ownerDocument ||
@@ -2655,10 +2688,36 @@
     }
 
     if (win && typeof win.scrollTo === "function") {
-      win.scrollTo(0, target);
+      win.scrollTo(0, Math.max(0, target));
     } else if (scroller) {
-      scroller.scrollTop = target;
+      scroller.scrollTop = Math.max(0, target);
     }
+  }
+
+  // flex-direction: column-reverse puts the scroll origin at the bottom (Chrome
+  // reports scrollTop 0 there and negative values above). A page-level scroller
+  // is never treated as reversed. Returns null when it cannot tell: without a
+  // computed style, a scrollTop of 0 fits both directions (the bottom of a
+  // reversed scroller, the top of a normal one).
+  function isReversedScroller(win, scroller) {
+    const ownerDocument = scroller && scroller.ownerDocument;
+    if (!ownerDocument || scroller === ownerDocument.scrollingElement ||
+      scroller === ownerDocument.documentElement || scroller === ownerDocument.body) {
+      return false;
+    }
+    if (Number(scroller.scrollTop || 0) < 0) {
+      return true;
+    }
+    let style = null;
+    try {
+      style = win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(scroller) : null;
+    } catch (_error) {
+      style = null;
+    }
+    if (!style) {
+      return Number(scroller.scrollTop || 0) > 0 ? false : null;
+    }
+    return /flex/.test(String(style.display || "")) && String(style.flexDirection || "") === "column-reverse";
   }
 
   function delay(ms) {
