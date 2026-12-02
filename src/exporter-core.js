@@ -1152,10 +1152,14 @@
     // reads "Used <app>: <tool title>".
     const frame = queryOne(node, "iframe");
     const toolRow = queryOne(node, "[data-testid='tool-cell-row']");
-    // The tool row's label is its first text-bearing leaf (a status badge may follow).
-    const rowLabel = toolRow
-      ? [toolRow, ...queryAll(toolRow, "*")].find((element) => element.children.length === 0 && cleanInline(element.textContent).length > 0)
-      : null;
+    // The tool row's label is the leaf that reads "Used <app>: <title>"; an avatar
+    // initial may come before it and a status badge after it. Without a colon,
+    // the longest text leaf is the label.
+    const leaves = toolRow
+      ? [toolRow, ...queryAll(toolRow, "*")].filter((element) => element.children.length === 0 && cleanInline(element.textContent).length > 0)
+      : [];
+    const rowLabel = leaves.find((element) => element.textContent.includes(":")) ||
+      leaves.reduce((longest, element) => (!longest || cleanInline(element.textContent).length > cleanInline(longest.textContent).length ? element : longest), null);
     const label = cleanInline(
       (frame && attr(frame, "title")) || (rowLabel ? String(rowLabel.textContent || "").replace(/^\s*Used\s+/i, "") : ""),
     );

@@ -282,6 +282,16 @@ test("Review: a Claude app row keeps the reply's prose around it, and stays out 
      </div></div>`,
   );
   assert.equal(badge.messages[0].markdown, "Drawing.\n\n[Visual: Draw Diagram (Excalidraw)]");
+
+  // A connector without a favicon shows its initial before the label.
+  const initial = claudeExport(
+    t,
+    `<div data-testid="transcript-row" data-turn-key="r4"><div data-is-streaming="false">
+       <div class="standard-markdown"><p>Drawing.</p></div>
+       <div data-mcp-app-row><button data-testid="tool-cell-row"><div><div><span dir="auto">E</span></div><div>Used Excalidraw: Draw Diagram</div></div></button></div>
+     </div></div>`,
+  );
+  assert.equal(initial.messages[0].markdown, "Drawing.\n\n[Visual: Draw Diagram (Excalidraw)]");
 });
 
 test("Review: an inline drawing keeps its link, emphasis and sentence intact", (t) => {
