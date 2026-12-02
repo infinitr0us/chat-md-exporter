@@ -63,6 +63,7 @@ const referencedFiles = [
   "src/options-defaults.js",
   "src/page-math-sources.js",
   "src/html-export.js",
+  "src/visual-replay.js",
   "vendor/markdown-it/markdown-it.min.js",
   "vendor/temml/temml.min.js",
   "vendor/temml/temml-assets.js",
@@ -103,6 +104,16 @@ const expectedHtmlVersion = /const EXPECTED_HTML_EXPORT_VERSION = (\d+);/.exec(b
 if (!htmlVersion || !expectedHtmlVersion || htmlVersion[1] !== expectedHtmlVersion[1]) {
   throw new Error(
     `HTML_EXPORT_VERSION (${htmlVersion && htmlVersion[1]}) and EXPECTED_HTML_EXPORT_VERSION (${expectedHtmlVersion && expectedHtmlVersion[1]}) must match.`,
+  );
+}
+
+// And for the interactive versions of visuals.
+const replaySource = fs.readFileSync(path.join(root, "src/visual-replay.js"), "utf8");
+const replayVersion = /const REPLAY_VERSION = (\d+);/.exec(replaySource);
+const expectedReplayVersion = /const EXPECTED_REPLAY_VERSION = (\d+);/.exec(backgroundSource);
+if (!replayVersion || !expectedReplayVersion || replayVersion[1] !== expectedReplayVersion[1]) {
+  throw new Error(
+    `REPLAY_VERSION (${replayVersion && replayVersion[1]}) and EXPECTED_REPLAY_VERSION (${expectedReplayVersion && expectedReplayVersion[1]}) must match.`,
   );
 }
 

@@ -45,10 +45,12 @@ async function withChrome(chrome, run) {
 }
 
 test("option defaults expose the shape the options page and content script consume", () => {
-  assert.deepEqual(Object.keys(DEFAULTS).sort(), ["boldTurnLabels", "filenameTemplate", "includeThinking", "saveAs"]);
+  assert.deepEqual(Object.keys(DEFAULTS).sort(), ["boldTurnLabels", "embedVisualLibraries", "filenameTemplate", "includeThinking", "interactiveVisuals", "saveAs"]);
   assert.equal(DEFAULTS.includeThinking, false);
   assert.equal(DEFAULTS.boldTurnLabels, false);
   assert.equal(DEFAULTS.saveAs, true);
+  assert.equal(DEFAULTS.interactiveVisuals, true);
+  assert.equal(DEFAULTS.embedVisualLibraries, false);
   assert.equal(DEFAULTS.filenameTemplate, "{site}-{title}-{timestamp}.md");
 });
 
@@ -67,7 +69,7 @@ test("loadOptions migrates pre-0.3 local settings into sync storage", async () =
   const chrome = fakeChromeStorage({ local });
   const options = await withChrome(chrome, () => loadOptions());
 
-  assert.deepEqual(options, { includeThinking: true, boldTurnLabels: false, filenameTemplate: "{title}.md", saveAs: false });
+  assert.deepEqual(options, { ...DEFAULTS, includeThinking: true, filenameTemplate: "{title}.md", saveAs: false });
   assert.deepEqual(
     chrome.storage.sync._data,
     { includeThinking: true, filenameTemplate: "{title}.md", saveAs: false },

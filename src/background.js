@@ -27,6 +27,7 @@ const HTML_FILES = [
   "vendor/temml/temml.min.js",
   "vendor/temml/temml-assets.js",
   "src/html-export.js",
+  "src/visual-replay.js",
 ];
 const MIME_TYPES = { markdown: "text/markdown;charset=utf-8", html: "text/html;charset=utf-8" };
 const OFFSCREEN_DOCUMENT_URL = "offscreen.html";
@@ -36,9 +37,11 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 12;
+const EXPECTED_CORE_VERSION = 14;
 // Must match HTML_EXPORT_VERSION in src/html-export.js (checked the same way).
-const EXPECTED_HTML_EXPORT_VERSION = 2;
+const EXPECTED_HTML_EXPORT_VERSION = 3;
+// Must match REPLAY_VERSION in src/visual-replay.js (checked the same way).
+const EXPECTED_REPLAY_VERSION = 3;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
@@ -51,6 +54,18 @@ let sessionDownloadsQueue = Promise.resolve();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.kind === "capture-visual") {
     pictureVisibleArea(message, sender)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) }));
+    return true;
+  }
+  if (message && message.kind === "read-canvas-code") {
+    readCanvasCode(message, sender)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) }));
+    return true;
+  }
+  if (message && message.kind === "replay-fetch") {
+    fetchForReplay(message, sender)
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) }));
     return true;
@@ -291,6 +306,176 @@ async function cropPicture(shot, rect, viewport) {
   }
 }
 
+// The interactive versions of visuals: only for the page itself (not a frame
+// inside it), while an HTML export runs in its tab.
+function htmlExportTab(sender) {
+  const tab = sender && sender.tab;
+  if (!tab || typeof tab.id !== "number" || activeExports.get(tab.id) !== "html") {
+    return null;
+  }
+  return sender.frameId == null || sender.frameId === 0 ? tab : null;
+}
+
+// Gemini keeps a Canvas app's file in its code editor (Monaco), which only the
+// page's own scripts can reach, so this runs in the page's context (world
+// "MAIN") and returns the file and language of the editor inside the visual's
+// chip. An oversize file is refused here, before it crosses into the extension.
+const VISUAL_KEY_ATTRIBUTE = "data-chat-exporter-visual";
+const MAX_CANVAS_CODE_CHARS = 2 * 1024 * 1024;
+
+function canvasCodeInPage(attribute, key, maxChars, expectedTitle) {
+  const chip = document.querySelector(`[${attribute}="${key}"]`);
+  const monaco = window.monaco;
+  if (!chip || !monaco || !monaco.editor || typeof monaco.editor.getEditors !== "function") {
+    return null;
+  }
+  // Still the visual the export pictured: the same title (as the content
+  // script's geminiChipTitle reads it).
+  const comparable = (text) => String(text || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const titleNode = chip.querySelector(".title") || chip.querySelector("[data-test-id*='title']");
+  const frame = chip.querySelector("iframe");
+  const title = (titleNode && titleNode.textContent) || (frame && frame.getAttribute("title")) || "";
+  if (typeof expectedTitle === "string" && comparable(title) !== comparable(expectedTitle)) {
+    return null;
+  }
+  for (const editor of monaco.editor.getEditors()) {
+    const node = editor && typeof editor.getContainerDomNode === "function" ? editor.getContainerDomNode() : null;
+    const model = node && chip.contains(node) && typeof editor.getModel === "function" ? editor.getModel() : null;
+    if (model && typeof model.getValueLength === "function" && model.getValueLength() > maxChars) {
+      return null;
+    }
+    if (model && typeof model.getValue === "function") {
+      const code = String(model.getValue());
+      const language = typeof model.getLanguageId === "function" ? String(model.getLanguageId() || "") : "";
+      return code.length <= maxChars ? { code, language } : null;
+    }
+  }
+  return null;
+}
+
+async function readCanvasCode(message, sender) {
+  const tab = htmlExportTab(sender);
+  const key = String((message && message.key) || "");
+  let page = null;
+  try {
+    page = new URL(sender.url || tab.url || "");
+  } catch (_error) {
+    page = null;
+  }
+  if (!tab || !page || page.protocol !== "https:" || page.hostname !== "gemini.google.com" || !/^[A-Za-z0-9_-]{1,80}$/.test(key)) {
+    return { ok: false, reason: "not a Gemini export" };
+  }
+  const [execution] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id, frameIds: [0] },
+    world: "MAIN",
+    func: canvasCodeInPage,
+    args: [VISUAL_KEY_ATTRIBUTE, key, MAX_CANVAS_CODE_CHARS, typeof message.title === "string" ? message.title.slice(0, 500) : null],
+  });
+  const result = execution && execution.result;
+  const code = result && typeof result.code === "string" ? result.code : "";
+  return code.trim() && code.length <= MAX_CANVAS_CODE_CHARS
+    ? { ok: true, code, language: typeof result.language === "string" ? result.language.slice(0, 40) : "" }
+    : { ok: false, reason: "no code" };
+}
+
+// The offline option of the interactive versions: a library (text) or a font
+// (data: address) from a public library CDN, without cookies or referrer. Only
+// these hosts, also after a redirect: the address comes from the visual's code.
+// They allow it (CORS); cdn.tailwindcss.com does not, so the options page asks
+// for its optional host permission. The body is read with a byte cap, and the
+// final address is returned (a stylesheet's relative URLs resolve against it).
+const LIBRARY_HOSTS = new Set([
+  "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "esm.sh", "fonts.googleapis.com", "fonts.gstatic.com",
+  "cdn.tailwindcss.com", "code.jquery.com", "ajax.googleapis.com", "cdn.plot.ly", "d3js.org", "cdn.skypack.dev",
+]);
+const REPLAY_FETCH_LIMITS = { text: 6 * 1024 * 1024, dataUrl: 2 * 1024 * 1024 };
+const REPLAY_FETCH_TIMEOUT_MS = 20000;
+const FONT_TYPES = { woff2: "font/woff2", woff: "font/woff", ttf: "font/ttf", otf: "font/otf" };
+
+function libraryAddress(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "https:" && LIBRARY_HOSTS.has(url.hostname) && !url.username && !url.password ? url : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function fetchForReplay(message, sender) {
+  if (!htmlExportTab(sender)) {
+    return { ok: false, reason: "no HTML export is running in this tab" };
+  }
+  const url = libraryAddress(message && message.url);
+  if (!url) {
+    return { ok: false, reason: "not a library address" };
+  }
+  const as = message.as === "dataUrl" ? "dataUrl" : "text";
+  const fontType = FONT_TYPES[((/\.(woff2?|ttf|otf)$/i.exec(url.pathname) || [])[1] || "").toLowerCase()];
+  if (as === "dataUrl" && !fontType) {
+    return { ok: false, reason: "not a font" };
+  }
+  const limit = REPLAY_FETCH_LIMITS[as];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REPLAY_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(url.href, { credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
+    const finalUrl = libraryAddress(response.url || url.href);
+    if (!finalUrl) {
+      return { ok: false, reason: "redirected away from the library hosts" };
+    }
+    if (!response.ok) {
+      return { ok: false, reason: `HTTP ${response.status}` };
+    }
+    if (Number(response.headers.get("content-length")) > limit) {
+      return { ok: false, reason: "too large" };
+    }
+    const bytes = await readCapped(response, limit);
+    if (!bytes) {
+      controller.abort();
+      return { ok: false, reason: "too large" };
+    }
+    return as === "text"
+      ? { ok: true, text: new TextDecoder().decode(bytes), url: finalUrl.href }
+      : { ok: true, dataUrl: `data:${fontType};base64,${bytesToBase64(bytes)}`, url: finalUrl.href };
+  } catch (error) {
+    return { ok: false, reason: error && error.name === "AbortError" ? "timed out" : String((error && error.message) || error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The body's bytes, or null as soon as they pass the limit.
+async function readCapped(response, limit) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes.length > limit ? null : bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      try {
+        await reader.cancel();
+      } catch (_error) {
+        // already closing
+      }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return bytes;
+}
+
 function bytesToBase64(bytes) {
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) {
@@ -302,18 +487,20 @@ function bytesToBase64(bytes) {
 async function ensureScriptsInjected(tabId, format = "markdown") {
   const [probe] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (expectedVersion, expectedHtmlVersion) => {
+    func: (expectedVersion, expectedHtmlVersion, expectedReplayVersion) => {
       const core = window.ChatMarkdownExporter;
       const html = window.ChatMarkdownExporterHtml;
+      const replay = window.ChatMarkdownExporterReplay;
       return {
         core: Boolean(core && core.__version === expectedVersion),
         html: Boolean(
           html && html.__version === expectedHtmlVersion &&
+          replay && replay.__version === expectedReplayVersion &&
           typeof window.markdownit === "function" && window.temml && window.ChatMarkdownExporterTemmlAssets,
         ),
       };
     },
-    args: [EXPECTED_CORE_VERSION, EXPECTED_HTML_EXPORT_VERSION],
+    args: [EXPECTED_CORE_VERSION, EXPECTED_HTML_EXPORT_VERSION, EXPECTED_REPLAY_VERSION],
   });
   const loaded = (probe && probe.result) || {};
   if (!loaded.core) {

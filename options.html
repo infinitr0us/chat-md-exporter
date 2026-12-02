@@ -44,6 +44,22 @@
       </div>
 
       <label>
+        <input type="checkbox" id="opt-interactive-visuals">
+        <span>
+          HTML export: interactive versions of visuals
+          <span class="hint">Claude's visuals, Gemini's Canvas apps and ChatGPT's charts get a "Run the interactive version" section under their picture. It runs the visual's own code in a sandboxed frame, only when you open it.</span>
+        </span>
+      </label>
+
+      <label>
+        <input type="checkbox" id="opt-embed-visual-libraries">
+        <span>
+          Save their libraries in the file for offline reading
+          <span class="hint">Larger files. Off: libraries such as Chart.js load from the web when a visual runs. On: they are saved in the export; Chrome asks once to let the extension read cdn.tailwindcss.com, which Gemini's apps use.</span>
+        </span>
+      </label>
+
+      <label>
         <input type="checkbox" id="opt-save-as">
         <span>
           Always show the Save As dialog

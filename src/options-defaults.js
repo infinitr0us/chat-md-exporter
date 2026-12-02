@@ -16,6 +16,10 @@
     boldTurnLabels: false,
     filenameTemplate: "{site}-{title}-{timestamp}.md",
     saveAs: true,
+    // HTML export: a "Run the interactive version" section under each visual
+    // whose code the site keeps, and whether its libraries are saved in the file.
+    interactiveVisuals: true,
+    embedVisualLibraries: false,
   };
 
   // Versions before 0.3 stored options in chrome.storage.local; current versions

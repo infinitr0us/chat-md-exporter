@@ -2,7 +2,7 @@
   // Bump CONTENT_VERSION whenever the popup→content-script contract changes
   // (return value, options shape, etc.) so a stale copy left in a previously
   // opened ChatGPT/Claude tab is replaced on the next export.
-  const CONTENT_VERSION = 8;
+  const CONTENT_VERSION = 9;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list
   // reaches the top; the others load everything up front but get a short grace
@@ -14,6 +14,32 @@
   // the whole export (UTF-8 bytes), with room for the message's own overhead.
   const PICTURE_BUDGET_CHARS = 24 * 1024 * 1024;
   const MAX_EXPORT_BYTES = 56 * 1024 * 1024;
+  // Libraries saved into the interactive versions (the offline option): each
+  // frame holds its own copy, so the total is capped, and so is one document.
+  const EMBED_BUDGET_CHARS = 16 * 1024 * 1024;
+  const EMBED_DOCUMENT_CHARS = 8 * 1024 * 1024;
+  // Requests for the offline option: libraries (scripts, stylesheets) and
+  // fonts counted apart, so a stylesheet's many font files cannot use up the
+  // libraries' share (one Google Fonts sheet had 46).
+  const MAX_LIBRARY_FETCHES = 60;
+  const MAX_FONT_FETCHES = 400;
+  const LIBRARY_CACHE_CHARS = 32 * 1024 * 1024;
+  // All interactive versions together (their frames' documents, base64).
+  const REPLAY_BUDGET_CHARS = 24 * 1024 * 1024;
+  const REPLAY_HEIGHT_SLACK = 16;
+  const CHART_TEXT_HEIGHT = 100;
+  // Reading the sources: one request, and all of it.
+  const FETCH_TIMEOUT_MS = 15000;
+  const GATHER_DEADLINE_MS = 60000;
+  // Gemini: the Code view coming up, then its editor filling.
+  const CODE_VIEW_WAIT_MS = 8000;
+  const EDITOR_FILL_WAIT_MS = 3000;
+  // What a reader is told under each kind of interactive version.
+  const REPLAY_NOTES = {
+    claude: "Styled after Claude's page; a button that would send a message to Claude shows the message instead.",
+    chatgpt: "Redrawn from the chart's data with Chart.js, so it looks a little different from ChatGPT's chart.",
+    gemini: "Parts that need Gemini itself (asking it something) do not work here.",
+  };
 
   function byteLength(text) {
     try {
@@ -75,14 +101,7 @@
         captureVisual,
         // Visuals the export leaves out (a thinking panel) are not pictured.
         includeThinking: options.includeThinking,
-        onProgress: (info) => {
-          try {
-            // The promise rejects when nobody is listening; progress is best effort.
-            Promise.resolve(chrome.runtime.sendMessage({ kind: "export-progress", info })).catch(() => {});
-          } catch (_error) {
-            // extension context gone (e.g. reloaded mid-export)
-          }
-        },
+        onProgress: sendProgress,
       });
       if (!sameConversation()) {
         throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
@@ -105,33 +124,68 @@
       let warnings = conversation.warnings;
       if (format === "html") {
         const pictures = { ...(collected.pictures || {}) };
+        // Interactive versions (by visual key), after the pictures: reading a
+        // Gemini app's code switches its view, which must not be pictured.
+        let replays = {};
+        const replayWarnings = [];
+        if (options.interactiveVisuals !== false && window.ChatMarkdownExporterReplay) {
+          sendProgress({ phase: "replays" });
+          const gathered = await gatherReplays({
+            core,
+            conversation,
+            siteId,
+            pictures,
+            embed: options.embedVisualLibraries === true,
+            sameConversation,
+          });
+          replays = gathered.replays;
+          replayWarnings.push(...gathered.warnings);
+          if (!sameConversation()) {
+            throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
+          }
+        }
         const sizeWarnings = [];
-        const render = () => htmlExport.serializeHtml(
-          sizeWarnings.length > 0 ? { ...conversation, warnings: [...conversation.warnings, ...sizeWarnings] } : conversation,
-          {
-            exportedAt: exportedAt.toISOString(),
-            generator: `Chat Markdown Exporter ${extensionVersion()}`.trim(),
-            visualImages: pictures,
-          },
-        );
+        const render = () => {
+          const extra = [...replayWarnings, ...sizeWarnings];
+          return htmlExport.serializeHtml(
+            extra.length > 0 ? { ...conversation, warnings: [...conversation.warnings, ...extra] } : conversation,
+            {
+              exportedAt: exportedAt.toISOString(),
+              generator: `Chat Markdown Exporter ${extensionVersion()}`.trim(),
+              visualImages: pictures,
+              visualReplays: replays,
+            },
+          );
+        };
         let rendered = render();
         // The export travels to the worker and on to the download in single
-        // messages: leave out the largest pictures until it fits.
+        // messages: leave out the largest pictures and interactive versions
+        // until it fits.
         const tooLarge = new Set();
+        const replaysLeftOut = new Set();
+        const sizeOf = (item) => (item.picture ? pictures[item.key].dataUrl.length : replays[item.key].poster.length);
         for (let round = 0; round < 4; round += 1) {
           const excess = byteLength(rendered.html) - MAX_EXPORT_BYTES;
           if (excess <= 0) {
             break;
           }
-          const largest = Object.keys(pictures).sort((a, b) => pictures[b].dataUrl.length - pictures[a].dataUrl.length);
+          const largest = [
+            ...Object.keys(pictures).map((key) => ({ key, picture: true })),
+            ...Object.keys(replays).map((key) => ({ key, picture: false })),
+          ].sort((a, b) => sizeOf(b) - sizeOf(a));
           if (largest.length === 0) {
             break;
           }
           let freed = 0;
-          for (const key of largest) {
-            freed += pictures[key].dataUrl.length;
-            tooLarge.add(key);
-            delete pictures[key];
+          for (const item of largest) {
+            freed += sizeOf(item);
+            if (item.picture) {
+              tooLarge.add(item.key);
+              delete pictures[item.key];
+            } else {
+              replaysLeftOut.add(item.key);
+              delete replays[item.key];
+            }
             if (freed > excess) {
               break;
             }
@@ -144,6 +198,13 @@
           sizeWarnings.push(
             `${leftOut.size} picture${leftOut.size === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit; ${leftOut.size === 1 ? "its visual is" : "their visuals are"} shown as labelled boxes.`,
           );
+        }
+        if (replaysLeftOut.size > 0) {
+          sizeWarnings.push(
+            `${replaysLeftOut.size} interactive version${replaysLeftOut.size === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit.`,
+          );
+        }
+        if (sizeWarnings.length > 0) {
           rendered = render();
         }
         content = rendered.html;
@@ -172,6 +233,355 @@
       };
     },
   };
+
+  function sendProgress(info) {
+    try {
+      // The promise rejects when nobody is listening; progress is best effort.
+      Promise.resolve(chrome.runtime.sendMessage({ kind: "export-progress", info })).catch(() => {});
+    } catch (_error) {
+      // extension context gone (e.g. reloaded mid-export)
+    }
+  }
+
+  // The worker's answer, or null; with a deadline, an answer that comes later
+  // is not waited for (and so not used).
+  async function askWorker(message, deadline = Infinity) {
+    let timer = 0;
+    try {
+      const answer = Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => null);
+      if (deadline === Infinity) return await answer;
+      const late = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+      });
+      return await Promise.race([answer, late]);
+    } catch (_error) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function utf8Length(text) {
+    try {
+      return new TextEncoder().encode(String(text)).length;
+    } catch (_error) {
+      return String(text).length * 3;
+    }
+  }
+
+  // The interactive versions of the export's visuals: each visual's code, read
+  // from the site's own conversation data (Claude, ChatGPT) or from its code
+  // editor (Gemini), as a document src/html-export.js runs in a sandboxed frame
+  // (see src/visual-replay.js). Best effort, and bounded in time: a visual
+  // without one keeps its picture, and the export says how many have none.
+  async function gatherReplays({ core, conversation, siteId, pictures, embed, sameConversation }) {
+    const replayApi = window.ChatMarkdownExporterReplay;
+    const result = { replays: {}, warnings: [] };
+    const entries = ((conversation.htmlTokens && conversation.htmlTokens.items) || [])
+      .filter((item) => item && item.type === "visual" && typeof item.key === "string" && item.key);
+    // The visuals that could have an interactive version.
+    const candidates = entries.filter((entry) => (
+      siteId === "claude" ? /^visualize$/i.test(String(entry.kind || ""))
+        : siteId === "chatgpt" ? entry.kind === "chart"
+          : siteId === "gemini" ? entry.kind === "Canvas app"
+            : false
+    ));
+    if (!replayApi || candidates.length === 0) {
+      return result;
+    }
+    // A stalled request or a slow page must not cost the user the export they
+    // already scanned: whatever is not read by then is left out.
+    const deadline = Date.now() + GATHER_DEADLINE_MS;
+    const inTime = () => Date.now() < deadline && sameConversation();
+
+    const documents = new Map();
+    try {
+      if (siteId === "claude") {
+        const data = await readClaudeConversation(deadline);
+        const widgets = data ? replayApi.claudeWidgets(data) : [];
+        for (const [key, widget] of replayApi.matchSources(candidates, widgets)) {
+          const doc = widget.code ? replayApi.claudeDocument(widget.code) : null;
+          if (doc) documents.set(key, doc);
+        }
+      } else if (siteId === "chatgpt") {
+        // Each chart from the message the page shows it in (by the message's
+        // id), so a regenerated answer's chart never stands in for the one
+        // pictured. Without an id, only a conversation that never branched
+        // can be matched along its one branch.
+        const data = await readChatGptConversation(deadline);
+        if (data) {
+          const byMessage = replayApi.chatGptChartsByMessage(data);
+          const pairs = [];
+          const groups = new Map();
+          const loose = [];
+          for (const entry of candidates) {
+            if (!entry.messageId) {
+              loose.push(entry);
+            } else if (byMessage.has(entry.messageId)) {
+              if (!groups.has(entry.messageId)) groups.set(entry.messageId, []);
+              groups.get(entry.messageId).push(entry);
+            }
+          }
+          for (const [messageId, group] of groups) {
+            pairs.push(...replayApi.matchSources(group, byMessage.get(messageId)));
+          }
+          if (loose.length > 0 && !replayApi.chatGptBranched(data)) {
+            const rest = replayApi.chatGptCharts(data).filter((chart) => !groups.has(chart.messageId));
+            pairs.push(...replayApi.matchSources(loose, rest));
+          }
+          for (const [key, chart] of pairs) {
+            const doc = replayApi.chatGptChartDocument(chart.spec);
+            if (doc) documents.set(key, doc);
+          }
+        }
+      } else if (siteId === "gemini") {
+        for (const [key, file] of await readGeminiCanvases(core, candidates, { inTime, sameConversation, deadline })) {
+          const doc = replayApi.geminiDocument(file.code, file.language);
+          if (doc) documents.set(key, doc);
+        }
+      }
+    } catch (_error) {
+      // as if nothing was found: the warning below says so
+    }
+
+    let embedBudget = EMBED_BUDGET_CHARS;
+    let replayBudget = REPLAY_BUDGET_CHARS;
+    let cachedChars = 0;
+    let notEmbedded = 0;
+    let overBudget = 0;
+    const fetched = new Map();
+    const libraryFetches = new Set();
+    const fontFetches = new Set();
+    const fetchResource = (url, as) => {
+      const id = `${as} ${url}`;
+      if (!fetched.has(id)) {
+        const counts = as === "dataUrl" ? fontFetches : libraryFetches;
+        if (counts.size >= (as === "dataUrl" ? MAX_FONT_FETCHES : MAX_LIBRARY_FETCHES) || !inTime()) return Promise.resolve(null);
+        counts.add(id);
+        fetched.set(id, askWorker({ kind: "replay-fetch", url, as }, deadline).then((response) => {
+          const body = response && response.ok ? (as === "dataUrl" ? response.dataUrl : response.text) : null;
+          // What is kept for reuse is bounded too.
+          if (typeof body !== "string" || cachedChars + body.length > LIBRARY_CACHE_CHARS) return null;
+          cachedChars += body.length;
+          return { body, url: typeof response.url === "string" ? response.url : url };
+        }));
+      }
+      return fetched.get(id);
+    };
+    // The poster's size, known before it is built: the document as base64 and
+    // the poster's own few hundred characters.
+    const posterSize = (doc) => Math.ceil(utf8Length(doc) / 3) * 4 + 2048;
+    for (const [key, original] of documents) {
+      let doc = original;
+      let embedded = false;
+      let unsaved = [];
+      if (embed) {
+        const libraries = replayApi.libraryTags(doc).length;
+        if (embedBudget > 0 && libraries > 0 && inTime()) {
+          const saved = await replayApi.embedLibraries(doc, fetchResource, { maxBytes: Math.min(EMBED_DOCUMENT_CHARS, embedBudget) });
+          // The copy with its libraries, if it fits; else the one that loads
+          // them from the web, which may.
+          if (saved.embedded > 0 && posterSize(saved.html) <= replayBudget) {
+            embedBudget -= saved.bytes;
+            doc = saved.html;
+            embedded = true;
+            // Module code that imports from the web still needs it.
+            unsaved = [...saved.failed, ...replayApi.remoteImports(doc)];
+          } else {
+            unsaved = [...replayApi.libraryTags(doc).map((tag) => tag.url), ...replayApi.remoteImports(doc)];
+          }
+        } else {
+          unsaved = [...replayApi.libraryTags(doc).map((tag) => tag.url), ...replayApi.remoteImports(doc)];
+        }
+        notEmbedded += unsaved.length;
+      }
+      if (posterSize(doc) > replayBudget) {
+        overBudget += 1;
+        continue;
+      }
+      const poster = replayApi.posterDocument(doc);
+      replayBudget -= poster.length;
+      // The visual's height on the page, with a little room for the replay's
+      // own margins so that it does not scroll; a ChatGPT redraw also shows the
+      // title and notes that the picture (the drawing only) leaves out.
+      const picture = pictures[key];
+      const shown = picture && picture.height > 0 ? picture.height : replayHeightOnPage(core, key);
+      // Where it still loads from: its remaining library tags, and what an
+      // embedded stylesheet could not save (a font, an @import).
+      const hosts = new Set(replayApi.libraryHosts(doc));
+      for (const url of unsaved) {
+        try {
+          hosts.add(new URL(url).host);
+        } catch (_error) {
+          // not an address on the web
+        }
+      }
+      result.replays[key] = {
+        poster,
+        height: shown > 0 ? shown + REPLAY_HEIGHT_SLACK + (siteId === "chatgpt" ? CHART_TEXT_HEIGHT : 0) : 0,
+        hosts: [...hosts],
+        embedded,
+        note: REPLAY_NOTES[siteId] || "",
+      };
+    }
+
+    const missing = candidates.length - Object.keys(result.replays).length - overBudget;
+    if (missing > 0) {
+      result.warnings.push(missing === 1
+        ? "1 visual has no interactive version: its code could not be read from the site or cannot run here."
+        : `${missing} visuals have no interactive version: their code could not be read from the site or cannot run here.`);
+    }
+    if (overBudget > 0) {
+      result.warnings.push(`${overBudget} interactive version${overBudget === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit.`);
+    }
+    if (notEmbedded > 0) {
+      result.warnings.push(notEmbedded === 1
+        ? "1 file the interactive versions need (a library or a font) could not be saved in the export; it loads from the web when a visual runs."
+        : `${notEmbedded} files the interactive versions need (libraries or fonts) could not be saved in the export; they load from the web when a visual runs.`);
+    }
+    return result;
+  }
+
+  // The visual's frame height on the page now, for one that was not pictured.
+  function replayHeightOnPage(core, key) {
+    const attribute = core.visualKeyAttribute || "data-chat-exporter-visual";
+    const element = document.querySelector(`[${attribute}="${cssEscape(key)}"]`);
+    const frame = element && (element.localName === "iframe" ? element : element.querySelector("iframe"));
+    const height = frame ? frame.getBoundingClientRect().height : 0;
+    return height > 0 ? Math.round(height) : 0;
+  }
+
+  function cssEscape(value) {
+    return typeof CSS !== "undefined" && CSS && typeof CSS.escape === "function"
+      ? CSS.escape(value)
+      : String(value).replace(/["\\]/g, "\\$&");
+  }
+
+  // The site's own API, with the page's sign-in; given up after a while, and in
+  // any case at the gathering's deadline.
+  async function fetchJson(path, init = {}, deadline = Infinity) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const wait = Math.max(0, Math.min(FETCH_TIMEOUT_MS, deadline - Date.now()));
+    const timer = setTimeout(() => controller && controller.abort(), wait);
+    try {
+      const response = await fetch(path, { credentials: "include", ...init, ...(controller ? { signal: controller.signal } : {}) });
+      return response.ok ? await response.json() : null;
+    } catch (_error) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+  // Claude's page loads the conversation from its own API with the page's
+  // sign-in; a conversation belongs to one of the account's organizations, and
+  // the others answer 403.
+  async function readClaudeConversation(deadline) {
+    const id = (new RegExp(`/chat/(${UUID})`, "i").exec(location.pathname) || [])[1];
+    if (!id) return null;
+    const organizations = await fetchJson("/api/organizations", {}, deadline);
+    const ids = (Array.isArray(organizations) ? organizations : [])
+      .map((organization) => organization && organization.uuid)
+      .filter((uuid) => typeof uuid === "string" && new RegExp(`^${UUID}$`, "i").test(uuid));
+    for (const organization of ids) {
+      if (Date.now() >= deadline) break;
+      const data = await fetchJson(`/api/organizations/${organization}/chat_conversations/${id}?tree=True&rendering_mode=messages&render_all_tools=true`, {}, deadline);
+      if (data && Array.isArray(data.chat_messages)) {
+        return data;
+      }
+    }
+    return null;
+  }
+
+  // ChatGPT's page loads the conversation with the session's access token,
+  // which stays in this function.
+  async function readChatGptConversation(deadline) {
+    const id = (new RegExp(`/c/(${UUID})`, "i").exec(location.pathname) || [])[1];
+    if (!id) return null;
+    const session = await fetchJson("/api/auth/session", {}, deadline);
+    const token = session && typeof session.accessToken === "string" ? session.accessToken : "";
+    if (!token) return null;
+    const data = await fetchJson(`/backend-api/conversation/${id}`, { headers: { Authorization: `Bearer ${token}` } }, deadline);
+    return data && data.mapping ? data : null;
+  }
+
+  // A Gemini Canvas app's file is in its code editor, which opens with the
+  // chip's Code toggle (value "code", else the first of its two; the labels are
+  // localized). The chip must be the visual's (its title, in this
+  // conversation) before the toggle, in the page when the editor is read, and
+  // again when the file comes back; the read retries while the editor fills.
+  // Then the chip goes back to the view it showed and the reader's place is
+  // kept, also after the deadline, but not once another conversation is open.
+  // A chip whose current view is unknown is left alone.
+  async function readGeminiCanvases(core, entries, { inTime, sameConversation, deadline }) {
+    const attribute = core.visualKeyAttribute || "data-chat-exporter-visual";
+    const replayApi = window.ChatMarkdownExporterReplay;
+    const files = new Map();
+    const shows = (toggle) => toggle.classList.contains("mat-button-toggle-checked") ||
+      Boolean(toggle.querySelector("[aria-checked='true'], [aria-pressed='true']"));
+    for (const entry of entries) {
+      if (!inTime()) break;
+      const chip = document.querySelector(`[${attribute}="${cssEscape(entry.key)}"]`);
+      if (!chip || chip.localName !== "immersive-entry-chip") continue;
+      const ours = () => chip.isConnected && sameConversation() &&
+        replayApi.titleKey(geminiChipTitle(chip)) === replayApi.titleKey(entry.title);
+      if (!ours()) continue;
+      const toggles = Array.from(chip.querySelectorAll("mat-button-toggle"));
+      if (toggles.length !== 2) continue;
+      const codeToggle = toggles.find((toggle) => toggle.getAttribute("value") === "code") || toggles[0];
+      const shown = toggles.find(shows) || null;
+      if (!shown) continue;
+      const here = () => inTime() && ours();
+      const restoreScroll = saveScrollOffsets(chip);
+      try {
+        if (shown !== codeToggle) {
+          pressToggle(codeToggle);
+          await waitUntil(() => !here() || chip.querySelector(".monaco-editor"), CODE_VIEW_WAIT_MS);
+        }
+        const until = Math.min(deadline, Date.now() + EDITOR_FILL_WAIT_MS);
+        while (here()) {
+          const response = await askWorker({ kind: "read-canvas-code", key: entry.key, title: entry.title }, deadline);
+          if (response && response.ok && typeof response.code === "string" && response.code.trim() && here()) {
+            files.set(entry.key, { code: response.code, language: typeof response.language === "string" ? response.language : "" });
+            break;
+          }
+          if (Date.now() >= until) break;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+      } finally {
+        if (shown !== codeToggle && chip.isConnected && sameConversation()) {
+          pressToggle(shown);
+          await waitUntil(() => !chip.isConnected || shows(shown), 3000);
+        }
+        if (sameConversation()) restoreScroll();
+      }
+    }
+    return files;
+  }
+
+  // The chip's title as the export read it (exporter-core's describeGeminiCanvas):
+  // its title element, else its frame's title.
+  function geminiChipTitle(chip) {
+    const title = chip.querySelector(".title") || chip.querySelector("[data-test-id*='title']");
+    const frame = chip.querySelector("iframe");
+    return (title && title.textContent) || (frame && frame.getAttribute("title")) || "";
+  }
+
+  function pressToggle(toggle) {
+    const button = toggle.querySelector("button") || toggle;
+    button.click();
+  }
+
+  async function waitUntil(condition, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (condition()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return Boolean(condition());
+  }
 
   // Brings a visual into view, waits for it to draw, and has the worker take a
   // screenshot of the tab cropped to the part of it the page shows. A visual

@@ -164,7 +164,7 @@
   const VISUAL_EDGE = "\u0003";
   // Start of a generated link; see finalizeLinkMarks.
   const LINK_MARK = "\u0007";
-  const CORE_VERSION = 12;
+  const CORE_VERSION = 14;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -1611,6 +1611,16 @@
     return false;
   }
 
+  function visualMessageId(node) {
+    for (let current = node; current && current.nodeType === ELEMENT_NODE; current = current.parentElement) {
+      const id = attr(current, "data-chatgpt-selection-message-id") || attr(current, "data-message-id");
+      if (id) {
+        return id;
+      }
+    }
+    return "";
+  }
+
   function renderVisual(visual, state, node) {
     state.renderStats.visuals = (state.renderStats.visuals || 0) + 1;
     const label = state.htmlTokens
@@ -1622,6 +1632,9 @@
         block: Boolean(visual.block),
         // The picture the export took of it, if any (see VISUAL_KEY_ATTRIBUTE).
         key: node ? attr(node, VISUAL_KEY_ATTRIBUTE) : "",
+        // The site's id of the message showing it (ChatGPT), so that its
+        // interactive version comes from that very message (src/visual-replay.js).
+        messageId: node ? visualMessageId(node) : "",
       })
       : `[Visual: ${visualLabelText(visual.title || "untitled")}${visual.kind ? ` (${visualLabelText(visual.kind)})` : ""}]`;
     const details = visual.details
@@ -4288,6 +4301,9 @@
     listConversationTurns,
     serializeMarkdown,
     visualPictureElement,
+    // The attribute that names each exported visual on the page (and in the
+    // export's tokens); the HTML export finds a Gemini app's chip by it.
+    visualKeyAttribute: VISUAL_KEY_ATTRIBUTE,
     // Not part of the extension contract; exposed so tests can exercise pure
     // helpers at scales that would be impractical through a DOM.
     __internals: { orderByPrecedence },

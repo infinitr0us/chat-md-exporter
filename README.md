@@ -27,7 +27,7 @@ A self-contained Manifest V3 extension that exports the current ChatGPT, Claude,
 | Filenames | `slugify` strips all non-ASCII → `chat--<timestamp>.md` for CJK titles. | `sanitizeFilenameSegment` keeps Unicode letters/digits and strips everything Chrome's download API rejects (OS-reserved chars, control/format characters such as emoji ZWJ, leading/trailing `~`/`.`, Windows device names); a name Chrome still rejects falls back to `chat-export-<timestamp>.md`. Filename template (`{site}-{title}-{timestamp}.md`) is user-configurable. |
 | Images & attachments | Dropped silently. | Rendered as `![alt](src)` (or `[image: alt]` when `src` is missing). Gemini and ChatGPT generated-file cards keep their filename as a `[Generated file: name]` placeholder (a file card in a ChatGPT prompt becomes `[Attachment: name]`); Claude file uploads and artifacts become `[Attachment: name]` / `[Artifact: title (type)]`. Session-local `blob:` images become `[image: alt]`. |
 | Inline visuals | Dropped silently, or their labels and axis ticks leaked into the text. | Charts, diagrams and small apps drawn inside a reply (Claude's inline visuals and connector apps, ChatGPT's charts and learning modules, Gemini's Canvas apps, and any other drawing, canvas or embedded frame) become `[Visual: title (kind)]` placeholders, and the export warns that Markdown cannot hold them. ChatGPT charts keep their subtitle and footnote; learning modules keep their formula and captions. Icons and their hidden titles stay out of the text. |
-| HTML export | None. | **Export HTML** writes one self-contained page from the same extraction as the Markdown: replies rendered from that Markdown (markdown-it), every formula as MathML made by Temml from its TeX source, prompts verbatim, reasoning as a collapsible Thinking section, a picture of each inline visual as the page showed it, light and dark themes, and a contents list of the rounds. The page has no scripts and needs no network apart from the conversation's own images. |
+| HTML export | None. | **Export HTML** writes one self-contained page from the same extraction as the Markdown: replies rendered from that Markdown (markdown-it), every formula as MathML made by Temml from its TeX source, prompts verbatim, reasoning as a collapsible Thinking section, a picture of each inline visual as the page showed it, an interactive version of the visuals whose code the site keeps (Claude's visuals, Gemini's Canvas apps, ChatGPT's charts), light and dark themes, and a contents list of the rounds. The page has no scripts of its own and needs no network apart from the conversation's own images and, when you run an interactive visual, its libraries. |
 | Tests | Only synthetic fixtures, custom DOM harness. | Real jsdom for every test; integration tests load the sanitized per-site samples in `tests/fixtures/`. |
 | Options | None. | `chrome.storage.sync`-backed options page (settings roam across signed-in Chrome profiles): include-thinking toggle, optional bold round and role labels (off by default), filename template with live preview, Save As toggle. |
 
@@ -59,6 +59,8 @@ Math is exported as TeX, `$…$` inline and a `$$` block for each display equati
 **Export HTML** saves the same conversation as one `.html` file to read in a browser. Each formula is drawn as math (MathML, converted from its TeX source by [Temml](https://temml.org)), so the page needs no script and no network, renders the same offline, and also shows in previews that run no scripts (such as Quick Look on iPhone and iPad). The TeX source of each formula stays in the page. Replies are rendered from the exported Markdown with [markdown-it](https://github.com/markdown-it/markdown-it); your prompts appear as you typed them; reasoning (with **Include thinking**) is a collapsible **Thinking** section; and the page follows the system's light or dark theme. Images load from the web when the page is opened, as they did in the conversation. Both libraries ship inside the extension (`vendor/`) and are injected into the tab only for an HTML export.
 
 Inline visuals (charts, diagrams and small apps) appear in the HTML page as pictures taken while exporting: the export scrolls to each visual, waits for it to draw, and takes a screenshot of the tab cropped to the part the page shows, leaving out a header or the message box covering it. Keep the tab in view while the popup says it is taking pictures; a visual it could not picture (an app that did not open, a tab out of view, the size limit) stays a labelled box and the export says why. The screenshot is allowed by the same click on the extension icon that starts the export (`activeTab`), is taken only while that export runs and that tab is the active one, and stays in the exported file. The Markdown export never scrolls to visuals or takes pictures.
+
+Where the site keeps a visual's code, the HTML page also has a closed **Run the interactive version** section under its picture: Claude's inline visuals (their widget code), Gemini's Canvas apps (the app's HTML file) and ChatGPT's charts (redrawn with Chart.js from the chart's data). Opening the section runs the visual in a sandboxed frame, kept apart from the page and from your files; nothing runs or loads before you open it. Libraries such as Chart.js load from the web when it runs, unless **Save their libraries in the file for offline reading** is on in the options (larger files; Chrome then asks once to let the extension read `cdn.tailwindcss.com`, which Gemini's apps use). The code comes from the site itself with your sign-in, read-only: Claude's and ChatGPT's own conversation data, and Gemini's code editor, which the export opens and closes again for each app (after the pictures are taken). Claude's page styles are not part of that data, so a replay is styled after them; a button that would send Claude a message shows the message instead. Parts of an app that need the site itself (asking Gemini something) do not work. Turn the section off with **HTML export: interactive versions of visuals** in the options. ChatGPT's learning modules are built into ChatGPT, so they stay pictures, as do connector apps (Excalidraw) and Gemini apps written in React. A visual is paired with its code by title; when that is ambiguous (two visuals with one title, a regenerated answer), it keeps only its picture. The offline option fetches libraries only from public library CDNs, without cookies.
 
 Configure defaults via the **Options** link in the popup (or `chrome://extensions` → Details → Extension options).
 
@@ -101,7 +103,8 @@ chat-md-exporter-v2/
 │   ├── exporter-core.js
 │   ├── html-export.js            # renders the HTML export page
 │   ├── options-defaults.js
-│   └── page-math-sources.js      # runs in the Kimi page: copies formula TeX sources into the DOM
+│   ├── page-math-sources.js      # runs in the Kimi page: copies formula TeX sources into the DOM
+│   └── visual-replay.js          # interactive versions of visuals: sources, documents, offline libraries
 ├── vendor/
 │   ├── markdown-it/              # markdown-it 15 (MIT): Markdown to HTML
 │   └── temml/                    # Temml 0.14 (MIT): TeX to MathML, with its stylesheet and font
@@ -118,6 +121,8 @@ chat-md-exporter-v2/
     ├── page-math-sources.test.js # Kimi formula sources read from the page
     ├── html-export.test.js       # the HTML export: MathML, safety, every fixture
     ├── visual-capture.test.js    # pictures of visuals: identity, recycling, file cards
+    ├── visual-replay.test.js     # interactive versions: sources, matching, documents
+    ├── visual-replay-export.test.js # interactive versions in the export, per site
     └── fixtures/                 # synthetic per-site DOMs for the integration tests
         ├── chatgpt-sample.html
         ├── chatgpt-2026-10-sample.html
@@ -143,11 +148,17 @@ automatically when no capture is present.
 
 The extension runs entirely in your browser. It reads only the conversation on the active
 tab when you click **Export Markdown**, writes the result straight to a local download, and
-sends nothing to any server. It requests no host permissions — only `activeTab`, `scripting`,
-`downloads`, `storage`, and `offscreen`. An exported HTML page runs no script (its Content
-Security Policy allows none); opening it loads only the conversation's images from the web.
-The pictures of visuals in an HTML export are screenshots of the exporting tab, cropped to each
-visual and kept only in the exported file.
+sends nothing to any server. It needs no host permissions, only `activeTab`, `scripting`,
+`downloads`, `storage`, and `offscreen`; the one optional host permission, `cdn.tailwindcss.com`,
+is asked for only when you turn on saving the interactive visuals' libraries in the file. An
+exported HTML page runs no script of its own; opening it loads only the conversation's images from
+the web. If it has interactive versions of visuals, its Content Security Policy lets their
+sandboxed frames run scripts and load libraries, which happens only when you open one (without
+them, the policy allows no script at all). The pictures of visuals in an HTML export are
+screenshots of the exporting tab, cropped to each visual and kept only in the exported file. For
+the interactive versions, the HTML export reads the conversation's own data from the site with
+your sign-in (read-only, nothing is sent anywhere) and, with the offline option, fetches the
+libraries from their public CDNs without cookies.
 
 ## Contributing
 

@@ -5,6 +5,7 @@
   "description": "Export ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations to Markdown or HTML, with LaTeX math, images, and long chats.",
   "version": "0.10.0",
   "permissions": ["activeTab", "scripting", "downloads", "storage", "offscreen"],
+  "optional_host_permissions": ["https://cdn.tailwindcss.com/*"],
   "background": {
     "service_worker": "src/background.js"
   },

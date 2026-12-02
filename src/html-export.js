@@ -9,11 +9,15 @@
 //   font are inlined.
 // - Prompts are verbatim text, as the sites show them.
 // - With Include thinking, reasoning is a collapsible "Thinking" section.
-// - Inline visuals are labelled boxes (their capture is a later step).
+// - Inline visuals are boxes with the picture the export took of them, and,
+//   where the site keeps the visual's code (src/visual-replay.js), a closed
+//   "Run the interactive version" section holding a sandboxed frame.
 //
-// The page runs no script, and its Content Security Policy allows none: it
-// loads only images (from the web, as the conversation showed them) and its
-// own inline styles and font.
+// The page runs no script of its own. Without interactive versions its Content
+// Security Policy allows none: it loads only images (from the web, as the
+// conversation showed them) and its own inline styles and font. A frame inside
+// the page inherits that policy, so a page with interactive versions allows
+// scripts (and their libraries from the web) for those frames.
 //
 // Loaded into the tab next to the core (the libraries are globals there) and
 // required by the tests in Node (the libraries are passed in).
@@ -30,8 +34,26 @@
 
   // Bump whenever this file changes, like the core's CORE_VERSION: the worker
   // re-injects a tab's stale copy when this differs (src/background.js).
-  const HTML_EXPORT_VERSION = 2;
+  const HTML_EXPORT_VERSION = 3;
   const PROMPT_EXCERPT_LENGTH = 90;
+  const STRICT_CSP = "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'";
+  // Frames inherit the page's policy (srcdoc, data: and blob: frames alike;
+  // checked in Chromium 2026-12-02), so this is what a replay may do: its own
+  // scripts, libraries from the web or saved in the file (data: scripts), and
+  // the blob: copy of itself its poster switches to (src/visual-replay.js).
+  // The page itself has no script element; each frame is sandboxed without
+  // allow-same-origin.
+  const REPLAY_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data:; style-src 'unsafe-inline' https:; " +
+    "font-src data: https:; img-src https: http: data: blob:; connect-src https:; media-src https: data: blob:; " +
+    "frame-src blob:; worker-src blob:; base-uri 'none'; form-action 'none'";
+  // Never allow-same-origin: a srcdoc frame with it would share the page's
+  // origin. Forms (a calculator's submit handler), alerts, links in a new tab
+  // and downloads work as on the site.
+  const REPLAY_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+  // A replay frame's height: the visual's height on the page, within reason;
+  // the reader can drag the box taller.
+  const REPLAY_HEIGHT = { min: 200, max: 1000, fallback: 480 };
+  const MAX_POSTER_CHARS = 24 * 1024 * 1024;
   // Token keys after the prefix (see exporter-core's createHtmlTokens): an item
   // index, "b" (table-cell line break), "h" (Thinking label), or an inline
   // element's opening/closing pair ("so"/"sc" strong, "eo"/"ec" em, "do"/"dc"
@@ -59,7 +81,10 @@
     // Pictures the export took of the page's visuals, by visual key:
     // { dataUrl, width, height } (CSS pixels), from src/content-script.js.
     const pictures = options.visualImages && typeof options.visualImages === "object" ? options.visualImages : {};
-    const resolver = createTokenResolver(tokens, temml, pictures);
+    // Interactive versions, by visual key: { poster, height, hosts, embedded,
+    // note }, from src/content-script.js (poster: src/visual-replay.js).
+    const replays = options.visualReplays && typeof options.visualReplays === "object" ? options.visualReplays : {};
+    const resolver = createTokenResolver(tokens, temml, pictures, replays);
     const md = createMarkdownRenderer(markdownit, tokens, resolver);
     const exportedAt = normalizeExportedAt(options.exportedAt);
     const title = String(conversation.title || "Conversation");
@@ -107,7 +132,7 @@
       "<head>",
       '<meta charset="utf-8">',
       '<meta name="viewport" content="width=device-width, initial-scale=1">',
-      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">`,
+      `<meta http-equiv="Content-Security-Policy" content="${resolver.stats.replays > 0 ? REPLAY_CSP : STRICT_CSP}">`,
       '<meta name="referrer" content="no-referrer">',
       '<meta name="color-scheme" content="light dark">',
       `<meta name="generator" content="${escapeAttribute(generator)}">`,
@@ -353,9 +378,19 @@
     return picture;
   }
 
-  function createTokenResolver(tokens, temml, pictures = {}) {
+  // An interactive version for this visual, or null. The content script keys
+  // it by the visual it matched (by title, or by the key on the page).
+  function replayFor(replays, entry) {
+    const replay = entry && entry.key && Object.prototype.hasOwnProperty.call(replays, entry.key) ? replays[entry.key] : null;
+    if (!replay || typeof replay.poster !== "string" || replay.poster.length === 0 || replay.poster.length > MAX_POSTER_CHARS) {
+      return null;
+    }
+    return replay;
+  }
+
+  function createTokenResolver(tokens, temml, pictures = {}, replays = {}) {
     const prefix = tokens.prefix;
-    const stats = { mathErrors: 0 };
+    const stats = { mathErrors: 0, replays: 0 };
     const mathCache = new Map();
     const tokenPattern = new RegExp(`${prefix}(${TOKEN_KEY})x`, "g");
     const wholeToken = new RegExp(`^${prefix}(\\d+)x$`);
@@ -432,11 +467,25 @@
       const title = escapeHtml(entry.title || "untitled");
       const kind = entry.kind ? `<span class="visual-kind">${escapeHtml(entry.kind)}</span>` : "";
       const picture = pictureFor(pictures, entry);
-      if (picture) {
+      const pictureHtml = () => {
         const width = Number(picture.width) > 0 ? ` width="${Math.round(picture.width)}"` : "";
         const height = Number(picture.height) > 0 ? ` height="${Math.round(picture.height)}"` : "";
+        return `<img class="visual-picture" src="${picture.dataUrl}" alt="${escapeAttribute(entry.title || "visual")}"${width}${height} loading="lazy">`;
+      };
+      // The interactive version is a block of its own, so only a visual that
+      // stands alone (as a site's visual block does) carries one.
+      const replay = standalone ? replayFor(replays, entry) : null;
+      if (replay) {
+        stats.replays += 1;
+        return `<div class="visual${picture ? " visual-pictured" : ""} visual-replayable" role="figure" aria-label="${escapeAttribute(entry.title || "untitled")}">` +
+          (picture ? pictureHtml() : "") +
+          `<span class="visual-label"><span class="visual-title">${title}</span>${kind}</span>` +
+          `<span class="visual-note">${picture ? "A picture of the visual as the conversation showed it." : "Not captured: this visual was not pictured."}</span>` +
+          `${replayBlock(entry, replay)}</div>`;
+      }
+      if (picture) {
         return `<span class="visual visual-pictured" role="figure" aria-label="${escapeAttribute(entry.title || "untitled")}">` +
-          `<img class="visual-picture" src="${picture.dataUrl}" alt="${escapeAttribute(entry.title || "visual")}"${width}${height} loading="lazy">` +
+          pictureHtml() +
           `<span class="visual-label"><span class="visual-title">${title}</span>${kind}</span>` +
           `<span class="visual-note">A picture of the visual as the conversation showed it.</span></span>`;
       }
@@ -532,6 +581,35 @@
       // For String.split: captures the whole token, so the odd parts are tokens.
       splitPattern: new RegExp(`(${prefix}(?:${TOKEN_KEY})x)`),
     };
+  }
+
+  // Closed at first: the frame's poster writes the visual's document only once
+  // the section is open and in view (src/visual-replay.js), so a reader who
+  // never opens it runs nothing and loads nothing.
+  function replayBlock(entry, replay) {
+    const measured = Number(replay.height);
+    const height = Math.round(Math.min(REPLAY_HEIGHT.max, Math.max(REPLAY_HEIGHT.min, measured > 0 ? measured : REPLAY_HEIGHT.fallback)));
+    const hosts = Array.isArray(replay.hosts)
+      ? replay.hosts.map(String).filter((host) => /^[a-z0-9.-]+(?::\d+)?$/i.test(host))
+      : [];
+    let sources = "";
+    if (replay.embedded) {
+      sources = hosts.length > 0
+        ? ` Its libraries are saved in this file, except those from ${listText(hosts)}, which load from the web.`
+        : " Its libraries are saved in this file.";
+    } else if (hosts.length > 0) {
+      sources = ` When opened, it loads libraries from ${listText(hosts)}.`;
+    }
+    const note = typeof replay.note === "string" && replay.note ? ` ${replay.note}` : "";
+    const title = `Interactive version: ${entry.title || "visual"}`;
+    return '<details class="visual-replay"><summary>Run the interactive version</summary>' +
+      `<div class="visual-replay-frame" style="height:${height}px">` +
+      `<iframe sandbox="${REPLAY_SANDBOX}" title="${escapeAttribute(title)}" referrerpolicy="no-referrer" srcdoc="${escapeAttribute(replay.poster)}"></iframe></div>` +
+      `<span class="visual-note">${escapeHtml(`It runs the visual's own code in a frame kept apart from this page.${note}${sources}`)}</span></details>`;
+  }
+
+  function listText(items) {
+    return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
   }
 
   // \label{name} -> the \tag{...} of the same row (a row of an aligned block
@@ -730,6 +808,10 @@ th { background: var(--surface); }
 .visual-pictured { border-style: solid; }
 .visual-picture { display: block; max-width: 100%; height: auto; margin: 0 0 8px; border-radius: 6px; border: 1px solid var(--border); }
 .visual-inline { display: inline-flex; gap: 6px; align-items: baseline; padding: 0 6px; border: 1px dashed var(--border); border-radius: 6px; background: var(--surface); }
+.visual-replay { margin-top: 10px; }
+.visual-replay > summary { cursor: pointer; font-size: 0.875rem; font-weight: 600; color: var(--link); }
+.visual-replay-frame { margin-top: 8px; min-height: 160px; resize: vertical; overflow: hidden; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+.visual-replay-frame iframe { display: block; width: 100%; height: 100%; border: 0; }
 .empty { color: var(--muted); font-style: italic; }
 .warnings { margin-top: 32px; padding: 12px 16px; border: 1px solid var(--warn-border); border-radius: 8px; background: var(--warn-bg); }
 .warnings h2 { font-size: 1rem; margin: 0 0 6px; }
@@ -737,7 +819,7 @@ th { background: var(--surface); }
 .page-footer { margin-top: 32px; font-size: 0.8125rem; color: var(--muted); }
 @media print {
   body { max-width: none; padding: 0; }
-  .contents { display: none; }
+  .contents, .visual-replay { display: none; }
   .code-block, .math-display, .prompt, .visual, tr { break-inside: avoid; }
   a { color: inherit; }
 }`;

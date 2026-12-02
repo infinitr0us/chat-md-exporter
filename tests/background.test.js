@@ -228,7 +228,7 @@ test("an HTML export injects its libraries once, asks the page for HTML and save
     assert.equal(blob.mimeType, "text/html;charset=utf-8");
     calls.push("--");
   }
-  const htmlFiles = "files:vendor/markdown-it/markdown-it.min.js,vendor/temml/temml.min.js,vendor/temml/temml-assets.js,src/html-export.js";
+  const htmlFiles = "files:vendor/markdown-it/markdown-it.min.js,vendor/temml/temml.min.js,vendor/temml/temml-assets.js,src/html-export.js,src/visual-replay.js";
   const firstRun = calls.slice(0, calls.indexOf("--")).filter((call) => call.startsWith("files:") && !call.includes("page-math-sources"));
   assert.deepEqual(firstRun, [htmlFiles, "files:src/content-script.js"]);
   assert.ok(calls.includes('func:["html"]'), "the page is asked for HTML");
@@ -810,4 +810,168 @@ test("a failed initial search keeps listening for completion", async () => {
   mock.fireChanged({ id: 1, state: { current: "complete" } });
   assert.equal((await pending).outcome, "saved");
   await assertDownloadCleaned(mock);
+});
+
+// Step 3b (2026-12): the interactive versions of visuals. The worker reads a
+// Gemini app's file and fetches libraries only for the page of a tab whose
+// HTML export is running.
+function replayMock() {
+  const mock = createChromeMock();
+  mock.mainWorldCalls = [];
+  const original = mock.chrome.scripting.executeScript;
+  mock.chrome.scripting.executeScript = async (details) => {
+    if (details.world === "MAIN" && details.func) {
+      mock.mainWorldCalls.push(details);
+      return [{ result: mock.canvasFile === undefined ? { code: "<!doctype html><p>app</p>", language: "html" } : mock.canvasFile }];
+    }
+    return original(details);
+  };
+  mock.fetches = [];
+  mock.responses = new Map();
+  mock.sandboxExtras = {
+    URL,
+    AbortController,
+    TextDecoder,
+    btoa: (binary) => Buffer.from(binary, "binary").toString("base64"),
+    fetch: async (url, init) => {
+      mock.fetches.push({ url, init });
+      const entry = mock.responses.get(url) || { status: 404 };
+      const status = entry.status || 200;
+      const bytes = entry.bytes ? new Uint8Array(entry.bytes) : new TextEncoder().encode(entry.text || "");
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        url: entry.finalUrl || url,
+        headers: { get: (name) => (name.toLowerCase() === "content-length" && entry.length != null ? String(entry.length) : null) },
+        // A streamed body, in two chunks, unless the entry has none.
+        body: entry.noStream ? null : {
+          getReader: () => {
+            const chunks = [bytes.subarray(0, Math.ceil(bytes.length / 2)), bytes.subarray(Math.ceil(bytes.length / 2))];
+            return {
+              read: async () => (chunks.length > 0 ? { done: false, value: chunks.shift() } : { done: true, value: undefined }),
+              cancel: async () => { mock.cancelled = (mock.cancelled || 0) + 1; },
+            };
+          },
+        },
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length),
+      };
+    },
+  };
+  return mock;
+}
+
+// Answers come from the worker's own realm: compared as plain data.
+const ask = (handler, message, sender) => new Promise((resolve) => {
+  assert.equal(handler(message, sender, (value) => resolve(JSON.parse(JSON.stringify(value)))), true, "the response channel stays open");
+});
+
+async function withRunningExport(format, body) {
+  const mock = replayMock();
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const pending = startExport(handler, 61, format);
+  await flushMicrotasks();
+  await body(mock, handler);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  assert.equal((await pending).ok, true);
+  return { mock, handler };
+}
+
+test("a Gemini app's file is read in the page's context, only during that tab's HTML export", async () => {
+  const gemini = { tab: { id: 61 }, frameId: 0, url: "https://gemini.google.com/app/0000000000000001" };
+  const { mock, handler } = await withRunningExport("html", async (running, handlerNow) => {
+    const read = await ask(handlerNow, { kind: "read-canvas-code", key: "v3-0" }, gemini);
+    assert.deepEqual(read, { ok: true, code: "<!doctype html><p>app</p>", language: "html" });
+    const [call] = running.mainWorldCalls;
+    assert.deepEqual(JSON.parse(JSON.stringify(call.target)), { tabId: 61, frameIds: [0] });
+    assert.deepEqual(JSON.parse(JSON.stringify(call.args)), ["data-chat-exporter-visual", "v3-0", 2 * 1024 * 1024, null]);
+    await ask(handlerNow, { kind: "read-canvas-code", key: "v3-0", title: "Planner" }, gemini);
+    assert.equal(JSON.parse(JSON.stringify(running.mainWorldCalls[1].args))[3], "Planner", "the page checks the visual is still the one pictured");
+    for (const [message, sender] of [
+      [{ kind: "read-canvas-code", key: "v3-0\"] , *" }, gemini],
+      [{ kind: "read-canvas-code", key: "v3-0" }, { ...gemini, url: "https://claude.ai/chat/x" }],
+      [{ kind: "read-canvas-code", key: "v3-0" }, { ...gemini, url: "http://gemini.google.com/app/1" }],
+      [{ kind: "read-canvas-code", key: "v3-0" }, { ...gemini, frameId: 4 }],
+      [{ kind: "read-canvas-code", key: "v3-0" }, { ...gemini, tab: { id: 62 } }],
+    ]) {
+      assert.equal((await ask(handlerNow, message, sender)).ok, false, JSON.stringify([message, sender]));
+    }
+    running.canvasFile = { code: "   ", language: "html" };
+    assert.equal((await ask(handlerNow, { kind: "read-canvas-code", key: "v3-0" }, gemini)).ok, false, "an empty editor is no file");
+    running.canvasFile = null;
+    assert.equal((await ask(handlerNow, { kind: "read-canvas-code", key: "v3-0" }, gemini)).ok, false, "the page refused (oversize or no editor)");
+  });
+  assert.equal(mock.mainWorldCalls.length, 4);
+  // After the export, and during a Markdown export, nothing is read.
+  assert.equal((await ask(handler, { kind: "read-canvas-code", key: "v3-0" }, gemini)).ok, false);
+  await withRunningExport("markdown", async (running, handlerNow) => {
+    assert.equal((await ask(handlerNow, { kind: "read-canvas-code", key: "v3-0" }, gemini)).ok, false);
+    assert.equal(running.mainWorldCalls.length, 0);
+  });
+});
+
+test("the page-side Monaco read refuses an oversize file and reports the editor's language", () => {
+  const source = fs.readFileSync(BACKGROUND_PATH, "utf8");
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(`${/function canvasCodeInPage[\s\S]*?\n}\n/.exec(source)[0]}; this.read = canvasCodeInPage;`, sandbox);
+  const chip = { contains: (node) => node === "inside", querySelector: (selector) => (selector === ".title" ? { textContent: "Orbit planner" } : null) };
+  const editor = (value, language, node = "inside") => ({
+    getContainerDomNode: () => node,
+    getModel: () => ({ getValue: () => value, getValueLength: () => value.length, getLanguageId: () => language }),
+  });
+  let title = null;
+  const run = (editors) => {
+    sandbox.document = { querySelector: () => chip };
+    sandbox.window = { monaco: { editor: { getEditors: () => editors } } };
+    return JSON.parse(JSON.stringify(sandbox.read("data-x", "v1-0", 10, title)));
+  };
+  assert.deepEqual(run([editor("<p>other</p>", "html", "outside"), editor("<p>x</p>", "html")]), { code: "<p>x</p>", language: "html" });
+  assert.equal(run([editor("x".repeat(11), "html")]), null);
+  assert.deepEqual(run([editor("import x", "javascript")]), { code: "import x", language: "javascript" });
+  // Another app in the chip by now: nothing is read.
+  title = "orbit_planner";
+  assert.deepEqual(run([editor("<p>x</p>", "html")]), { code: "<p>x</p>", language: "html" });
+  title = "Another app";
+  assert.equal(run([editor("<p>x</p>", "html")]), null);
+});
+
+test("libraries for the offline option come only from library CDNs, without cookies, with a byte cap", async () => {
+  const page = { tab: { id: 61 }, frameId: 0, url: "https://claude.ai/chat/x" };
+  await withRunningExport("html", async (mock, handler) => {
+    const lib = "https://cdnjs.cloudflare.com/ajax/libs/x/1/x.min.js";
+    mock.responses.set(lib, { text: "window.lib = 1;" });
+    mock.responses.set("https://cdn.jsdelivr.net/npm/f@1/a.woff2", { bytes: [1, 2, 3] });
+    mock.responses.set("https://unpkg.com/big.js", { text: "x", length: 7 * 1024 * 1024 });
+    // No length header, a streamed body over the cap.
+    mock.responses.set("https://unpkg.com/stream.js", { bytes: new Array(6 * 1024 * 1024 + 10).fill(65) });
+    mock.responses.set("https://unpkg.com/pkg/style.css", { text: "a{}", finalUrl: "https://unpkg.com/pkg@1.2.3/dist/style.css" });
+    mock.responses.set("https://unpkg.com/away.js", { text: "x", finalUrl: "https://tracker.example/x.js" });
+    mock.responses.set("https://unpkg.com/down.js", { text: "x", finalUrl: "http://unpkg.com/down.js" });
+    assert.deepEqual(await ask(handler, { kind: "replay-fetch", url: lib, as: "text" }, page), { ok: true, text: "window.lib = 1;", url: lib });
+    assert.equal(mock.fetches[0].init.credentials, "omit");
+    assert.equal(mock.fetches[0].init.referrerPolicy, "no-referrer");
+    assert.deepEqual(await ask(handler, { kind: "replay-fetch", url: "https://cdn.jsdelivr.net/npm/f@1/a.woff2", as: "dataUrl" }, page),
+      { ok: true, dataUrl: "data:font/woff2;base64,AQID", url: "https://cdn.jsdelivr.net/npm/f@1/a.woff2" });
+    // A stylesheet that was redirected says where it came from.
+    assert.equal((await ask(handler, { kind: "replay-fetch", url: "https://unpkg.com/pkg/style.css", as: "text" }, page)).url, "https://unpkg.com/pkg@1.2.3/dist/style.css");
+    const before = mock.fetches.length;
+    const refused = [
+      { kind: "replay-fetch", url: "http://cdnjs.cloudflare.com/x.js", as: "text" },
+      { kind: "replay-fetch", url: "https://tracker.example/x.js", as: "text" },
+      { kind: "replay-fetch", url: lib, as: "dataUrl" },
+      { kind: "replay-fetch", url: "not a url", as: "text" },
+    ];
+    for (const message of refused) {
+      assert.equal((await ask(handler, message, page)).ok, false, message.url);
+    }
+    assert.equal(mock.fetches.length, before, "addresses off the list, and a non-font as a font, are never fetched");
+    for (const url of ["https://unpkg.com/big.js", "https://unpkg.com/stream.js", "https://unpkg.com/away.js", "https://unpkg.com/down.js", "https://unpkg.com/missing.js"]) {
+      assert.equal((await ask(handler, { kind: "replay-fetch", url, as: "text" }, page)).ok, false, url);
+    }
+    assert.equal(mock.cancelled, 1, "the oversize stream stopped early");
+    assert.equal((await ask(handler, { kind: "replay-fetch", url: lib, as: "text" }, { ...page, frameId: 2 })).ok, false);
+  });
 });
