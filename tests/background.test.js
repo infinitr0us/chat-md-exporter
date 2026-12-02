@@ -8,7 +8,7 @@ const BACKGROUND_PATH = path.join(__dirname, "..", "src", "background.js");
 const OFFSCREEN_PATH = path.join(__dirname, "..", "offscreen.js");
 
 const EXPORT_RESULT = {
-  markdown: "# Conversation",
+  content: "# Conversation",
   filename: "chat.md",
   messageCount: 2,
   warnings: [],
@@ -56,7 +56,7 @@ function createChromeMock(overrides = {}) {
         if (details.func) {
           const source = details.func.toString();
           if (source.includes("__version")) {
-            return [{ result: true }]; // core already current in the tab
+            return [{ result: overrides.loaded || { core: true, html: true } }]; // already current in the tab
           }
           if (state.scanGate) await state.scanGate;
           return [{ result: overrides.exportResult || EXPORT_RESULT }];
@@ -154,9 +154,9 @@ function loadBackground(mock) {
   return mock.listeners.message[0];
 }
 
-function startExport(handler, tabId) {
+function startExport(handler, tabId, format) {
   return new Promise((resolve) => {
-    const keepChannelOpen = handler({ kind: "start-export", tabId }, {}, resolve);
+    const keepChannelOpen = handler({ kind: "start-export", tabId, ...(format ? { format } : {}) }, {}, resolve);
     assert.equal(keepChannelOpen, true, "handler must keep the response channel open");
   });
 }
@@ -207,6 +207,53 @@ test("math sources are copied in the page's own world before the export, and a f
 
   assert.equal(response.ok, true);
   assert.deepEqual(calls, ["func", "files:src/content-script.js", "MAIN:src/page-math-sources.js", "func"]);
+});
+
+test("an HTML export injects its libraries once, asks the page for HTML and saves it as text/html", async () => {
+  const exportResult = { ...EXPORT_RESULT, content: "<!doctype html><title>x</title>", filename: "chat.html" };
+  const calls = [];
+  for (const loaded of [{ core: true, html: false }, { core: true, html: true }]) {
+    const mock = createChromeMock({ loaded, exportResult });
+    const original = mock.chrome.scripting.executeScript;
+    mock.chrome.scripting.executeScript = async (details) => {
+      calls.push(details.files ? `files:${details.files.join(",")}` : details.args ? `func:${JSON.stringify(details.args)}` : "func");
+      return original(details);
+    };
+    const handler = loadBackground(mock);
+    const response = await startExport(handler, 11, "html");
+    assert.equal(response.ok, true);
+    const blob = mock.sentMessages.find((message) => message.kind === "create-blob-url");
+    assert.equal(blob.content, exportResult.content);
+    assert.equal(blob.mimeType, "text/html;charset=utf-8");
+    calls.push("--");
+  }
+  const htmlFiles = "files:vendor/markdown-it/markdown-it.min.js,vendor/temml/temml.min.js,vendor/temml/temml-assets.js,src/html-export.js";
+  const firstRun = calls.slice(0, calls.indexOf("--")).filter((call) => call.startsWith("files:") && !call.includes("page-math-sources"));
+  assert.deepEqual(firstRun, [htmlFiles, "files:src/content-script.js"]);
+  assert.ok(calls.includes('func:["html"]'), "the page is asked for HTML");
+  assert.ok(!calls.slice(calls.indexOf("--")).includes(htmlFiles), "a tab that has the libraries is not injected again");
+});
+
+test("a Markdown export never injects the HTML libraries and saves text/markdown", async () => {
+  const mock = createChromeMock({ loaded: { core: true, html: false } });
+  const files = [];
+  const original = mock.chrome.scripting.executeScript;
+  mock.chrome.scripting.executeScript = async (details) => {
+    if (details.files) files.push(...details.files);
+    return original(details);
+  };
+  const response = await startExport(loadBackground(mock), 12);
+  assert.equal(response.ok, true);
+  assert.ok(!files.some((file) => file.startsWith("vendor/") || file === "src/html-export.js"));
+  assert.equal(mock.sentMessages.find((message) => message.kind === "create-blob-url").mimeType, "text/markdown;charset=utf-8");
+});
+
+test("an HTML export whose name Chrome rejects falls back to a .html name", async () => {
+  const mock = createChromeMock({ exportResult: { ...EXPORT_RESULT, content: "<p>x</p>", filename: "bad.html" } });
+  mock.state.rejectFilename = /^bad/;
+  const response = await startExport(loadBackground(mock), 13, "html");
+  assert.equal(response.ok, true);
+  assert.match(mock.state.downloadCalls[1].filename, /^chat-export-\d{8}T\d{6}Z\.html$/);
 });
 
 test("concurrent exports share a single offscreen document creation", async () => {
@@ -312,7 +359,7 @@ test("offscreen document revokes URLs, closes itself when empty, and expires orp
   new vm.Script(source, { filename: "offscreen.js" }).runInContext(sandbox);
 
   let response;
-  listener({ kind: "create-blob-url", markdown: "# x" }, {}, (r) => { response = r; });
+  listener({ kind: "create-blob-url", content: "# x" }, {}, (r) => { response = r; });
   assert.equal(response.url, "blob:offscreen-mock");
 
   listener({ kind: "revoke-blob-url", url: "blob:offscreen-mock" }, {}, (r) => { response = r; });
@@ -324,7 +371,7 @@ test("offscreen document revokes URLs, closes itself when empty, and expires orp
   assert.equal(closeCalls, 1);
 
   // A URL the worker never revokes expires on its own timer instead of leaking.
-  listener({ kind: "create-blob-url", markdown: "# y" }, {}, () => {});
+  listener({ kind: "create-blob-url", content: "# y" }, {}, () => {});
   assert.equal(timers.size, 1, "expiry timer armed");
   for (const fire of timers.values()) {
     fire();
@@ -400,7 +447,7 @@ test("an already complete Save As off download is saved and cleaned after search
   const response = await startExport(loadBackground(mock), 20);
   assert.equal(response.ok, true);
   assert.equal(response.outcome, "saved");
-  assert.equal(response.byteLength, Buffer.byteLength(EXPORT_RESULT.markdown));
+  assert.equal(response.byteLength, Buffer.byteLength(EXPORT_RESULT.content));
   assert.equal(mock.state.downloadCalls[0].saveAs, false);
   assert.deepEqual(mock.state.searchCalls, [1]);
   await assertDownloadCleaned(mock);

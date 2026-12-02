@@ -33,6 +33,12 @@ button {
   cursor: pointer;
 }
 
+.actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
 button:hover {
   border-color: color-mix(in srgb, CanvasText 36%, transparent);
 }

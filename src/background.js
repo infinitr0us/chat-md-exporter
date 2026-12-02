@@ -20,6 +20,15 @@ const CONTENT_FILE = "src/content-script.js";
 // Runs in the page's own context (world "MAIN"): copies math sources that only the
 // page's components hold (Kimi) onto the formula elements. See the file header.
 const PAGE_MATH_FILE = "src/page-math-sources.js";
+// Injected only for an HTML export: Markdown -> HTML, TeX -> MathML, and the page
+// renderer (vendor/ holds pinned copies; see scripts/vendor-libs.js).
+const HTML_FILES = [
+  "vendor/markdown-it/markdown-it.min.js",
+  "vendor/temml/temml.min.js",
+  "vendor/temml/temml-assets.js",
+  "src/html-export.js",
+];
+const MIME_TYPES = { markdown: "text/markdown;charset=utf-8", html: "text/html;charset=utf-8" };
 const OFFSCREEN_DOCUMENT_URL = "offscreen.html";
 const SESSION_DOWNLOADS_KEY = "activeDownloads";
 const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
@@ -27,7 +36,9 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 10;
+const EXPECTED_CORE_VERSION = 11;
+// Must match HTML_EXPORT_VERSION in src/html-export.js (checked the same way).
+const EXPECTED_HTML_EXPORT_VERSION = 1;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
@@ -95,10 +106,11 @@ chrome.downloads.onErased.addListener((downloadId) => {
   cleanupDownload(downloadId).catch(() => {});
 });
 
-async function handleStartExport({ tabId }) {
+async function handleStartExport({ tabId, format: requestedFormat }) {
   if (typeof tabId !== "number") {
     throw new Error("No target tab was provided.");
   }
+  const format = requestedFormat === "html" ? "html" : "markdown";
   // A second export on the same tab would fight the first over the scroll
   // container. The popup guards its own button, but it can be closed and
   // reopened (or opened in another window) mid-export.
@@ -108,24 +120,26 @@ async function handleStartExport({ tabId }) {
   activeExports.add(tabId);
   let execution;
   try {
-    await ensureScriptsInjected(tabId);
+    await ensureScriptsInjected(tabId, format);
     await copyPageMathSources(tabId);
 
     [execution] = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => window.ChatMarkdownExporterContent.exportCurrentConversation(),
+      func: (exportFormat) => window.ChatMarkdownExporterContent.exportCurrentConversation({ format: exportFormat }),
+      args: [format],
     });
   } finally {
     activeExports.delete(tabId);
   }
 
   const result = execution && execution.result;
-  if (!result || !result.markdown || !result.filename) {
+  if (!result || !result.content || !result.filename) {
     throw new Error("The page did not return an export result.");
   }
 
-  const download = await downloadMarkdown({
-    markdown: result.markdown,
+  const download = await downloadExport({
+    content: result.content,
+    format,
     filename: result.filename,
     saveAs: result.saveAs,
   });
@@ -139,19 +153,34 @@ async function handleStartExport({ tabId }) {
   };
 }
 
-async function ensureScriptsInjected(tabId) {
+async function ensureScriptsInjected(tabId, format = "markdown") {
   const [probe] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (expectedVersion) => {
+    func: (expectedVersion, expectedHtmlVersion) => {
       const core = window.ChatMarkdownExporter;
-      return Boolean(core && core.__version === expectedVersion);
+      const html = window.ChatMarkdownExporterHtml;
+      return {
+        core: Boolean(core && core.__version === expectedVersion),
+        html: Boolean(
+          html && html.__version === expectedHtmlVersion &&
+          typeof window.markdownit === "function" && window.temml && window.ChatMarkdownExporterTemmlAssets,
+        ),
+      };
     },
-    args: [EXPECTED_CORE_VERSION],
+    args: [EXPECTED_CORE_VERSION, EXPECTED_HTML_EXPORT_VERSION],
   });
-  if (!probe || !probe.result) {
+  const loaded = (probe && probe.result) || {};
+  if (!loaded.core) {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: CORE_FILES,
+    });
+  }
+  // About 300 KB of libraries: only for HTML exports, once per tab.
+  if (format === "html" && !loaded.html) {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: HTML_FILES,
     });
   }
   // The content script is small and its own CONTENT_VERSION guard replaces
@@ -175,15 +204,15 @@ async function copyPageMathSources(tabId) {
   }
 }
 
-async function downloadMarkdown({ markdown, filename, saveAs }) {
-  if (typeof markdown !== "string" || markdown.length === 0) {
-    throw new Error("No markdown content was provided.");
+async function downloadExport({ content, format = "markdown", filename, saveAs }) {
+  if (typeof content !== "string" || content.length === 0) {
+    throw new Error("No export content was provided.");
   }
   if (typeof filename !== "string" || filename.length === 0) {
     throw new Error("No filename was provided.");
   }
 
-  const url = await createBlobUrl(markdown);
+  const url = await createBlobUrl(content, MIME_TYPES[format] || MIME_TYPES.markdown);
 
   let downloadId;
   try {
@@ -195,7 +224,7 @@ async function downloadMarkdown({ markdown, filename, saveAs }) {
       if (!/invalid filename/i.test(String(error && error.message))) {
         throw error;
       }
-      downloadId = await startDownload(url, fallbackFilename(), saveAs);
+      downloadId = await startDownload(url, fallbackFilename(format), saveAs);
     }
   } catch (error) {
     forgetPendingFilename(url);
@@ -221,7 +250,7 @@ async function downloadMarkdown({ markdown, filename, saveAs }) {
     // before rememberDownload; cleanupDownload finds nothing the second time.
     await cleanupDownload(downloadId);
   }
-  return { downloadId, byteLength: new TextEncoder().encode(markdown).length, ...outcome };
+  return { downloadId, byteLength: new TextEncoder().encode(content).length, ...outcome };
 }
 
 // Best effort: the popup may be closed (the Save As dialog often closes it).
@@ -307,9 +336,9 @@ function startDownload(url, filename, saveAs) {
   });
 }
 
-function fallbackFilename() {
+function fallbackFilename(format = "markdown") {
   const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
-  return `chat-export-${timestamp}.md`;
+  return `chat-export-${timestamp}.${format === "html" ? "html" : "md"}`;
 }
 
 // downloadId -> blob URL lives both in memory (fast path) and in
@@ -387,7 +416,7 @@ async function ensureOffscreenDocument() {
   creatingOffscreenDocument = chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_URL,
     reasons: ["BLOBS"],
-    justification: "Create blob URLs for exporting large Markdown files.",
+    justification: "Create blob URLs for exporting large Markdown and HTML files.",
   });
   try {
     await creatingOffscreenDocument;
@@ -397,9 +426,9 @@ async function ensureOffscreenDocument() {
   }
 }
 
-async function createBlobUrl(markdown) {
+async function createBlobUrl(content, mimeType) {
   await ensureOffscreenDocument();
-  const response = await chrome.runtime.sendMessage({ kind: "create-blob-url", markdown });
+  const response = await chrome.runtime.sendMessage({ kind: "create-blob-url", content, mimeType });
   if (!response || !response.url) {
     throw new Error("Could not create a blob URL for the export.");
   }

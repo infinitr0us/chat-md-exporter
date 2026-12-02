@@ -1,11 +1,12 @@
 // Offscreen documents have DOM APIs the MV3 service worker lacks — here, only
 // URL.createObjectURL. The background worker asks us to mint a blob: URL for the
-// exported markdown and to revoke it once the download reaches a terminal state.
+// exported Markdown or HTML and to revoke it once the download reaches a terminal state.
 //
 // A BLOBS-reason document has no automatic lifetime limit, so we defend against
 // leaks from an unexpectedly terminated service worker: every URL auto-expires
 // after URL_EXPIRY_MS, and the document closes itself once no URLs remain.
 const URL_EXPIRY_MS = 10 * 60 * 1000;
+const ALLOWED_TYPES = new Set(["text/markdown;charset=utf-8", "text/html;charset=utf-8"]);
 
 const liveUrls = new Set();
 const expiryTimers = new Map();
@@ -14,8 +15,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message) {
     return false;
   }
-  if (message.kind === "create-blob-url" && typeof message.markdown === "string") {
-    const blob = new Blob([message.markdown], { type: "text/markdown;charset=utf-8" });
+  if (message.kind === "create-blob-url" && typeof message.content === "string") {
+    const type = ALLOWED_TYPES.has(message.mimeType) ? message.mimeType : "text/markdown;charset=utf-8";
+    const blob = new Blob([message.content], { type });
     const url = URL.createObjectURL(blob);
     trackUrl(url);
     sendResponse({ url });

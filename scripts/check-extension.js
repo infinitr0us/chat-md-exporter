@@ -62,10 +62,15 @@ const referencedFiles = [
   "src/exporter-core.js",
   "src/options-defaults.js",
   "src/page-math-sources.js",
+  "src/html-export.js",
+  "vendor/markdown-it/markdown-it.min.js",
+  "vendor/temml/temml.min.js",
+  "vendor/temml/temml-assets.js",
   // Referenced by the "scan" npm script and the README; a missing or unparseable
   // copy here usually means the file was left out of the release commit.
   "scripts/scan-leaks.js",
   "scripts/package-extension.js",
+  "scripts/vendor-libs.js",
 ];
 
 for (const file of referencedFiles) {
@@ -88,6 +93,16 @@ const expectedVersion = /const EXPECTED_CORE_VERSION = (\d+);/.exec(backgroundSo
 if (!coreVersion || !expectedVersion || coreVersion[1] !== expectedVersion[1]) {
   throw new Error(
     `CORE_VERSION (${coreVersion && coreVersion[1]}) and EXPECTED_CORE_VERSION (${expectedVersion && expectedVersion[1]}) must match.`,
+  );
+}
+
+// Same for the HTML export's renderer.
+const htmlSource = fs.readFileSync(path.join(root, "src/html-export.js"), "utf8");
+const htmlVersion = /const HTML_EXPORT_VERSION = (\d+);/.exec(htmlSource);
+const expectedHtmlVersion = /const EXPECTED_HTML_EXPORT_VERSION = (\d+);/.exec(backgroundSource);
+if (!htmlVersion || !expectedHtmlVersion || htmlVersion[1] !== expectedHtmlVersion[1]) {
+  throw new Error(
+    `HTML_EXPORT_VERSION (${htmlVersion && htmlVersion[1]}) and EXPECTED_HTML_EXPORT_VERSION (${expectedHtmlVersion && expectedHtmlVersion[1]}) must match.`,
   );
 }
 

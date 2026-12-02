@@ -162,7 +162,9 @@
   const HARD_BREAK = "\u0002";
   // Edge of an inline visual label; see finalizeVisualEdges.
   const VISUAL_EDGE = "\u0003";
-  const CORE_VERSION = 10;
+  // Start of a generated link; see finalizeLinkMarks.
+  const LINK_MARK = "\u0007";
+  const CORE_VERSION = 11;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -204,7 +206,11 @@
 
     const warnings = [];
     const includeThinking = !!options.includeThinking;
-    const boldTurnLabels = !!options.boldTurnLabels;
+    // The HTML export lays out its own round and role labels, so its message
+    // headings are always nested beneath them.
+    const html = options.target === "html";
+    const boldTurnLabels = !html && !!options.boldTurnLabels;
+    const htmlTokens = html ? createHtmlTokens(options.htmlNonce) : null;
     const renderOptions = { includeThinking };
     const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
     const rawMessages = options.snapshots && options.snapshots.length > 0
@@ -216,7 +222,7 @@
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
-        markdown: renderMessageMarkdown(message, warnings, { includeThinking, boldTurnLabels, renderStats, siteId: site.id }),
+        markdown: renderMessageMarkdown(message, warnings, { includeThinking, boldTurnLabels, renderStats, siteId: site.id, htmlTokens }),
       }))
       .filter((message) => message.markdown.length > 0);
 
@@ -234,11 +240,19 @@
 
     if (renderStats.visuals > 0) {
       const one = renderStats.visuals === 1;
-      warnings.push(
-        one
-          ? "1 inline visual (a chart, diagram or small app) was exported as a [Visual: ...] placeholder; Markdown cannot hold it."
-          : `${renderStats.visuals} inline visuals (charts, diagrams or small apps) were exported as [Visual: ...] placeholders; Markdown cannot hold them.`,
-      );
+      if (html) {
+        warnings.push(
+          one
+            ? "1 inline visual (a chart, diagram or small app) is shown as a labelled box; this export does not capture visuals yet."
+            : `${renderStats.visuals} inline visuals (charts, diagrams or small apps) are shown as labelled boxes; this export does not capture visuals yet.`,
+        );
+      } else {
+        warnings.push(
+          one
+            ? "1 inline visual (a chart, diagram or small app) was exported as a [Visual: ...] placeholder; Markdown cannot hold it."
+            : `${renderStats.visuals} inline visuals (charts, diagrams or small apps) were exported as [Visual: ...] placeholders; Markdown cannot hold them.`,
+        );
+      }
     }
 
     // ChatGPT's 2026-10 layout has no stop-button test id; a reply being written
@@ -271,6 +285,9 @@
       // from the final text, where code lines can look like headings.
       headingsNormalized: true,
       boldTurnLabels,
+      // Only for target "html": the messages are an intermediate for
+      // serializeHtml (src/html-export.js), not for serializeMarkdown.
+      ...(html ? { target: "html", htmlTokens } : {}),
     };
   }
 
@@ -823,9 +840,14 @@
       // typed, so it is emitted verbatim rather than escaped.
       preserveWhitespace: String(message.role || "").toLowerCase() === "user",
       inTable: false,
+      htmlTokens: renderOptions.htmlTokens || null,
     };
     const refined = Boolean(message.nodes && message.nodes.length > 0);
     const nodes = refined ? message.nodes : [message.node];
+    // The HTML export shows a prompt as the text it is, so none of the Markdown
+    // repairs apply: no heading shift, no closing fence, no blank-line folding,
+    // and a line break is just a newline.
+    const verbatim = Boolean(state.htmlTokens && state.preserveWhitespace);
     const body = nodes
       .map((node) => {
         if (!node) {
@@ -846,7 +868,8 @@
         // rendering is quoted by nodeToMarkdown.
         const thinkingSegment = state.includeThinking && !state.inThinking &&
           !isThinkingNode(contentNode) && Boolean(closestWithin(contentNode, THINKING_REMOVABLE_SELECTORS.join(", "), null));
-        const markdown = cleanMessageMarkdown(nodeToMarkdown(contentNode, thinkingSegment ? { ...state, inThinking: true } : state));
+        const rendered = nodeToMarkdown(contentNode, thinkingSegment ? { ...state, inThinking: true } : state);
+        const markdown = verbatim ? rendered.replace(/^(?:[ \t]*\n)+|\s+$/g, "") : cleanMessageMarkdown(rendered);
         if (markdown && thinkingSegment) {
           state.renderStats.thinkingBlocks += 1;
           return quoteThinking(markdown).trim();
@@ -855,11 +878,16 @@
       })
       .filter(Boolean)
       .join("\n\n");
+    if (verbatim) {
+      const text = finalizeLinkMarks(finalizeVisualEdges(body.replace(/\u0002/g, "")));
+      return expandCodePlaceholders(expandInlineCode(text, state.codeBlocks), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+    }
     // Code is still opaque here, so heading detection only ever sees prose.
-    const nested = normalizeMessageHeadings(closeUnterminatedFence(finalizeThinkingQuotes(body)), renderOptions.boldTurnLabels);
+    const thinkingLabel = state.htmlTokens ? `${state.htmlTokens.prefix}hx` : "**Thinking**";
+    const nested = normalizeMessageHeadings(closeUnterminatedFence(finalizeThinkingQuotes(body, thinkingLabel)), renderOptions.boldTurnLabels);
     // Trim blank lines only: leading spaces of verbatim user text are content.
-    const assembled = finalizeVisualEdges(finalizeHardBreaks(nested)).replace(/\u0005/g, "    ");
-    return expandCodePlaceholders(assembled, state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+    const assembled = finalizeLinkMarks(finalizeVisualEdges(finalizeHardBreaks(nested))).replace(/\u0005/g, "    ");
+    return expandCodePlaceholders(expandInlineCode(assembled, state.codeBlocks), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
   }
 
   // With Include thinking on, reasoning is set apart from the answer as a quote
@@ -877,7 +905,7 @@
     return `\n\n${lines.map((line) => (line ? `> ${line}` : ">")).join("\n")}\n\n`;
   }
 
-  function finalizeThinkingQuotes(markdown) {
+  function finalizeThinkingQuotes(markdown, labelText = "**Thinking**") {
     const label = `> ${THINKING_LABEL}`;
     const lines = String(markdown || "").split("\n");
     const out = [];
@@ -897,7 +925,7 @@
             index += 1;
           }
         } else {
-          out.push("> **Thinking**");
+          out.push(`> ${labelText}`);
         }
         block = "thinking";
         previousBlank = false;
@@ -920,7 +948,7 @@
     }
     // A thinking quote nested in a list item or a quote keeps its prefix and
     // gets its label where it stands; it is not merged.
-    return out.join("\n").split(THINKING_LABEL).join("**Thinking**");
+    return out.join("\n").split(THINKING_LABEL).join(labelText);
   }
 
   // Verbatim user text can open a fence it never closes (a truncated paste);
@@ -1038,7 +1066,7 @@
     const math = readMath(node, state);
     if (math) {
       return math.tex
-        ? formatMath(math.tex, math.display)
+        ? formatMath(math.tex, math.display, state)
         : escapeMarkdownText(normalizeText(math.fallbackText || ""), () => false);
     }
 
@@ -1141,7 +1169,7 @@
       case "br":
         if (state.preserveWhitespace) return "\n";
         // A hard break; a bare newline would be a soft break that renderers join.
-        return state.inTable ? "<br>" : `${HARD_BREAK}\n`;
+        return state.inTable ? tableLineBreak(state) : `${HARD_BREAK}\n`;
       case "hr":
         return "\n\n---\n\n";
       case "p":
@@ -1168,7 +1196,7 @@
         // the Open/Download button inside.
         return renderGeneratedFile(node);
       case "code":
-        return renderInlineCode(node.textContent);
+        return renderInlineCode(node.textContent, state);
       case "ul":
         return renderList(node, state, false);
       case "ol":
@@ -1180,7 +1208,7 @@
       case "a":
         return renderLink(node, state);
       case "img":
-        return renderImage(node);
+        return renderImage(node, state);
       case "figure":
         return renderFigure(node, state);
       case "table":
@@ -1194,19 +1222,28 @@
         return renderChildren(node, state);
       case "strong":
       case "b":
-        return wrapInline("**", renderChildren(node, state));
+        return wrapInline("**", renderChildren(node, state), state, "strong");
       case "em":
       case "i":
-        return wrapInline("*", renderChildren(node, state));
+        return wrapInline("*", renderChildren(node, state), state, "em");
       case "del":
       case "s":
       case "strike":
-        return wrapInline("~~", renderChildren(node, state));
+        return wrapInline("~~", renderChildren(node, state), state, "del");
       case "sup":
       case "sub": {
         // Markdown has no sub/superscript; the inline HTML tag is the portable form.
         const inner = cleanInline(renderChildren(node, state));
-        return inner ? `<${tag}>${inner}</${tag}>` : "";
+        if (!inner) {
+          return "";
+        }
+        // The HTML export's Markdown allows no raw HTML; a pair never straddles a
+        // blank line (two blocks).
+        if (state.htmlTokens && /\n[ \t]*\n/.test(inner)) {
+          return inner;
+        }
+        const [open, close] = state.htmlTokens ? htmlTagTokens(state, tag) : [`<${tag}>`, `</${tag}>`];
+        return `${open}${inner}${close}`;
       }
       case "input":
         // Task-list checkboxes; any other form control carries no content.
@@ -1278,7 +1315,8 @@
     if (!href || /^javascript:/i.test(href)) {
       return name ? escapeMarkdownText(name, () => false) : "";
     }
-    return `[${escapeLinkLabel(name || href)}](${formatLinkDestination(href)})`;
+    // Marked like every generated link; see finalizeLinkMarks.
+    return `${LINK_MARK}[${escapeLinkLabel(name || href)}](${formatLinkDestination(href)})`;
   }
 
   function renderClaudeArtifact(node) {
@@ -1520,7 +1558,14 @@
 
   function renderVisual(visual, state) {
     state.renderStats.visuals = (state.renderStats.visuals || 0) + 1;
-    const label = `[Visual: ${visualLabelText(visual.title || "untitled")}${visual.kind ? ` (${visualLabelText(visual.kind)})` : ""}]`;
+    const label = state.htmlTokens
+      ? htmlToken(state, {
+        type: "visual",
+        title: cleanInline(String(visual.title || "untitled").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")) || "untitled",
+        kind: cleanInline(String(visual.kind || "").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")),
+        block: Boolean(visual.block),
+      })
+      : `[Visual: ${visualLabelText(visual.title || "untitled")}${visual.kind ? ` (${visualLabelText(visual.kind)})` : ""}]`;
     const details = visual.details
       .map((detail) => {
         if (detail.math) {
@@ -1533,8 +1578,10 @@
     if (!visual.block) {
       // Phrasing content: the label stays inside its sentence, link or emphasis.
       // Its edges are marked so finalizeVisualEdges can keep two adjacent
-      // drawings apart ("[...] [...]", not a "[...][...]" reference link).
-      const inline = `${VISUAL_EDGE}${label}${VISUAL_EDGE}`;
+      // drawings apart ("[...] [...]", not a "[...][...]" reference link). The
+      // HTML export's token needs no edges (its box is set apart by its style),
+      // and the spaces they add would split emphasis around it.
+      const inline = state.htmlTokens ? label : `${VISUAL_EDGE}${label}${VISUAL_EDGE}`;
       return details.length > 0 ? `${inline}\n\n${details.join("\n\n")}\n\n` : inline;
     }
     return `\n${[label, ...details].join("\n\n")}\n\n`;
@@ -1556,7 +1603,7 @@
     const tex = (math && math.tex) || normalizeTex(attr(node, "aria-label"));
     if (tex) {
       // Display math cannot sit in a table cell.
-      return formatMath(tex, !state.inTable).trim();
+      return formatMath(tex, !state.inTable, state).trim();
     }
     if (math && math.fallbackText) {
       state.warnings.push(...notices);
@@ -1776,11 +1823,56 @@
     return Boolean(closest);
   }
 
-  function formatMath(tex, display) {
+  function formatMath(tex, display, state) {
+    if (state && state.htmlTokens) {
+      const token = htmlToken(state, { type: "math", tex: String(tex), display: Boolean(display) });
+      return display ? `\n${token}\n\n` : token;
+    }
     if (display) {
       return `\n$$\n${protectDisplayTex(tex)}\n$$\n\n`;
     }
     return `$${tex}$`;
+  }
+
+  // HTML export (extractConversation with target "html"): the message Markdown
+  // is an intermediate that src/html-export.js renders. What Markdown cannot
+  // carry (MathML, a visual's box, an image in verbatim prompt text, a line
+  // break in a table cell, the Thinking label) is a token there: one run of
+  // letters and digits, which no Markdown parser splits or escapes, carrying a
+  // per-export nonce so page text cannot imitate it. Numbered tokens index
+  // htmlTokens.items; "b" is a table-cell line break, "h" the Thinking label.
+  function createHtmlTokens(nonce) {
+    let value = String(nonce || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!value) {
+      const random = new Uint8Array(6);
+      if (typeof crypto !== "undefined" && crypto && typeof crypto.getRandomValues === "function") {
+        crypto.getRandomValues(random);
+      } else {
+        for (let index = 0; index < random.length; index += 1) random[index] = Math.floor(Math.random() * 256);
+      }
+      value = Array.from(random, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+    return { prefix: `cmx${value}t`, items: [] };
+  }
+
+  function htmlToken(state, item) {
+    const tokens = state.htmlTokens;
+    tokens.items.push(item);
+    return `${tokens.prefix}${tokens.items.length - 1}x`;
+  }
+
+  function tableLineBreak(state) {
+    return state.htmlTokens ? `${state.htmlTokens.prefix}bx` : "<br>";
+  }
+
+  // Opening and closing tokens of an inline element ("so"/"sc" for strong...);
+  // src/html-export.js maps them back to tags. Emitted in pairs only.
+  const HTML_TAG_TOKEN_LETTERS = { strong: "s", em: "e", del: "d", sup: "p", sub: "q" };
+
+  function htmlTagTokens(state, tag) {
+    const letter = HTML_TAG_TOKEN_LETTERS[tag];
+    const prefix = state.htmlTokens.prefix;
+    return [`${prefix}${letter}ox`, `${prefix}${letter}cx`];
   }
 
   // A line of display TeX that would open a Markdown block in a reader that does
@@ -1826,7 +1918,11 @@
     }
     if (state && state.inTable) {
       // A fenced block cannot live inside a table row.
-      return renderInlineCode(source.replace(/\s*\n\s*/g, " "));
+      return renderInlineCode(source.replace(/\s*\n\s*/g, " "), state);
+    }
+    // A code block in a prompt shown verbatim (HTML export) is shown as code.
+    if (state && state.htmlTokens && state.preserveWhitespace) {
+      return `\n${htmlToken(state, { type: "codeblock", text: source, language })}\n`;
     }
     const fence = createBacktickFence(source, 3);
     const fenced = `${fence}${language}\n${source}\n${fence}`;
@@ -2199,15 +2295,36 @@
     return label.split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9_+#.-]/g, "");
   }
 
-  function renderInlineCode(source) {
-    const value = String(source || "");
+  function renderInlineCode(source, state = {}) {
+    if (state.htmlTokens) {
+      return htmlToken(state, { type: "code", text: String(source || "") });
+    }
+    // A code span reads its line endings as spaces anyway; on one line it can
+    // never open a fence or split a heading or list item. A table row keeps
+    // its own <br> treatment below.
+    const value = state.inTable ? String(source || "") : String(source || "").replace(/\r\n?|\n/g, " ");
     const fence = createBacktickFence(value, 1);
     const needsPadding =
       value.startsWith("`") ||
       value.endsWith("`") ||
       (value.startsWith(" ") && value.endsWith(" ") && value.trim().length > 0);
     const padding = needsPadding ? " " : "";
-    return `${fence}${padding}${value}${padding}${fence}`;
+    const markdown = `${fence}${padding}${value}${padding}${fence}`;
+    if (!state.codeBlocks) {
+      return markdown;
+    }
+    // Opaque until the message is assembled (expandInlineCode), so prose
+    // cleanup cannot fold runs of spaces inside it ("a  b"). In a table row it
+    // first gets the cell's own treatment: line breaks and escaped pipes.
+    state.codeBlocks.push(state.inTable ? escapeTableCell(markdown.replace(/[ \t]*\n+[ \t]*/g, "<br>")) : markdown);
+    return `\u0000INL${state.codeBlocks.length - 1}\u0000`;
+  }
+
+  function expandInlineCode(markdown, codeBlocks) {
+    return String(markdown || "").replace(/\u0000INL(\d+)\u0000/g, (_match, index) => {
+      const code = codeBlocks && codeBlocks[Number(index)];
+      return code == null ? "" : code;
+    });
   }
 
   function createBacktickFence(value, minimumLength) {
@@ -2255,6 +2372,18 @@
     if (!href || /^javascript:/i.test(href)) {
       return rendered;
     }
+    // A prompt is verbatim text in the HTML export: a link the site made there
+    // keeps its own text and its full address. A link around an attached image
+    // (and nothing else) is the image.
+    if (state && state.htmlTokens && state.preserveWhitespace) {
+      const text = cleanInline(node.textContent || "");
+      if (!text && rendered) {
+        return rendered;
+      }
+      // A thumbnail with a caption: the image, then the caption as the link.
+      const images = queryAll(node, "img").map((image) => renderImage(image, state)).join("");
+      return `${images}${htmlToken(state, { type: "link", href, text: text || href })}`;
+    }
     // A URL the user typed into a prompt, which the site linkified: their text
     // was the bare URL, so keep it rather than add link syntax around it.
     const bare = (value) => String(value || "").replace(/\/+$/, "");
@@ -2272,10 +2401,19 @@
       : /^!\[/.test(rendered)
         ? rendered
         : escapeLinkLabel(rendered);
-    return `[${label}](${formatLinkDestination(href)})`;
+    // Marked so finalizeLinkMarks can escape a "!" that ends the text before it
+    // ("great!" then a citation), which would otherwise turn the link into an image.
+    return `${LINK_MARK}[${label}](${formatLinkDestination(href)})`;
   }
 
-  function renderImage(node) {
+  // An unescaped "!" right before a generated link becomes "\!"; the marks go.
+  function finalizeLinkMarks(markdown) {
+    return String(markdown || "")
+      .replace(/(\\*)!\u0007/g, (match, slashes) => (slashes.length % 2 === 1 ? `${slashes}!` : `${slashes}\\!`))
+      .replace(/\u0007/g, "");
+  }
+
+  function renderImage(node, state = {}) {
     const src = resolveUrl(node, "src") || resolveUrl(node, "data-src");
     const alt = cleanInline(attr(node, "alt"));
     const title = cleanInline(attr(node, "title"));
@@ -2284,10 +2422,17 @@
     if (!src || /^blob:/i.test(src)) {
       return alt ? `[image: ${escapeLinkLabel(alt)}]` : src ? "[image]" : "";
     }
+    // A prompt is verbatim text in the HTML export, where Markdown image syntax
+    // would stay literal.
+    if (state.htmlTokens && state.preserveWhitespace) {
+      return htmlToken(state, { type: "image", src, alt, title });
+    }
     const safeAlt = escapeLinkLabel(alt || "image");
     const destination = formatLinkDestination(src);
     if (title) {
-      return `![${safeAlt}](${destination} "${title.replace(/"/g, '\\"')}")`;
+      // A backslash that would escape what follows it (the closing quote, other
+      // punctuation) is doubled; one before a letter ("C:\lab") stays as it is.
+      return `![${safeAlt}](${destination} "${title.replace(/\\(?=[!-/:-@[-`{-~]|$)/g, "\\\\").replace(/"/g, '\\"')}")`;
     }
     return `![${safeAlt}](${destination})`;
   }
@@ -2427,7 +2572,7 @@
       .map((cells) =>
         cells.map((cell) =>
           // A row must stay on one line: join a cell's blocks with <br>.
-          escapeTableCell(cleanInline(renderChildren(cell, cellState)).replace(/[ \t]*\n+[ \t]*/g, "<br>")),
+          escapeTableCell(cleanInline(renderChildren(cell, cellState)).replace(/[ \t]*\n+[ \t]*/g, tableLineBreak(state))),
         ),
       );
 
@@ -2636,7 +2781,20 @@
 
   const DEFAULT_FILENAME_TEMPLATE = "{site}-{title}-{timestamp}.md";
 
-  function createFilename(title, siteId, date = new Date(), template) {
+  // format "html" gives the name an .html extension: a template's own ".md"
+  // becomes ".html", so one template serves both formats.
+  function createFilename(title, siteId, date = new Date(), template, format = "markdown") {
+    const name = createMarkdownFilename(title, siteId, date, template);
+    if (format !== "html") {
+      return name;
+    }
+    if (/\.html?$/i.test(name.replace(/\.md$/i, ""))) {
+      return name.replace(/\.md$/i, "");
+    }
+    return `${name.replace(/\.md$/i, "")}.html`;
+  }
+
+  function createMarkdownFilename(title, siteId, date, template) {
     const timestamp = toTimestamp(date instanceof Date ? date : new Date(date));
     const safeTitle =
       sanitizeFilenameSegment(truncateCodePoints(sanitizeFilenameSegment(title || "conversation"), 80)) ||
@@ -3751,7 +3909,11 @@
 
   // Emphasis markers must hug their content, so move any edge whitespace outside
   // them instead of dropping it ("<b>note: </b>text" -> "**note:** text").
-  function wrapInline(marker, value) {
+  // In the HTML export a span becomes a pair of tokens instead of its markers:
+  // CommonMark's flanking rules drop or mispair "**" next to punctuation
+  // ("这是**“重点”**内容"), and the page should show what the site showed. A span
+  // across a blank line keeps its markers, so a pair never straddles two blocks.
+  function wrapInline(marker, value, state = {}, tag = "") {
     const raw = String(value || "");
     const cleaned = cleanInline(raw);
     if (!cleaned) {
@@ -3759,7 +3921,10 @@
     }
     const lead = /^\s/.test(raw) ? " " : "";
     const trail = /\s$/.test(raw) ? " " : "";
-    return `${lead}${marker}${cleaned}${marker}${trail}`;
+    const [open, close] = state.htmlTokens && tag && !/\n[ \t]*\n/.test(cleaned)
+      ? htmlTagTokens(state, tag)
+      : [marker, marker];
+    return `${lead}${open}${cleaned}${close}${trail}`;
   }
 
   function normalizeTex(value) {

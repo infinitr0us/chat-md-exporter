@@ -2,7 +2,7 @@
   // Bump CONTENT_VERSION whenever the popup→content-script contract changes
   // (return value, options shape, etc.) so a stale copy left in a previously
   // opened ChatGPT/Claude tab is replaced on the next export.
-  const CONTENT_VERSION = 6;
+  const CONTENT_VERSION = 7;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list
   // reaches the top; the others load everything up front but get a short grace
@@ -16,10 +16,17 @@
 
   window.ChatMarkdownExporterContent = {
     __version: CONTENT_VERSION,
-    async exportCurrentConversation() {
+    // format "markdown" (the default) or "html"; the HTML export also needs
+    // src/html-export.js and its libraries, which the worker injects for it.
+    async exportCurrentConversation(request = {}) {
       const core = window.ChatMarkdownExporter;
       if (!core) {
         throw new Error("Exporter core was not loaded.");
+      }
+      const format = request && request.format === "html" ? "html" : "markdown";
+      const htmlExport = window.ChatMarkdownExporterHtml;
+      if (format === "html" && !htmlExport) {
+        throw new Error("The HTML exporter was not loaded.");
       }
 
       const options = await loadOptions();
@@ -57,27 +64,51 @@
         captureStats: collected.stats,
         includeThinking: options.includeThinking,
         boldTurnLabels: options.boldTurnLabels,
+        target: format,
       });
-      const markdown = core.serializeMarkdown(conversation, {
-        exportedAt: exportedAt.toISOString(),
-      });
+      let content;
+      let warnings = conversation.warnings;
+      if (format === "html") {
+        const rendered = htmlExport.serializeHtml(conversation, {
+          exportedAt: exportedAt.toISOString(),
+          generator: `Chat Markdown Exporter ${extensionVersion()}`.trim(),
+        });
+        content = rendered.html;
+        warnings = rendered.warnings;
+      } else {
+        content = core.serializeMarkdown(conversation, {
+          exportedAt: exportedAt.toISOString(),
+        });
+      }
       const filename = core.createFilename(
         conversation.title,
         conversation.site.id,
         exportedAt,
         options.filenameTemplate,
+        format,
       );
 
       return {
         filename,
-        markdown,
+        format,
+        content,
         messageCount: conversation.messages.length,
-        warnings: conversation.warnings,
+        warnings,
         stats: collected.stats,
         saveAs: options.saveAs,
       };
     },
   };
+
+  // Only for the page's "generator" line; an extension context that is gone
+  // (reloaded mid-export) must not fail the export.
+  function extensionVersion() {
+    try {
+      return chrome.runtime.getManifest().version || "";
+    } catch (_error) {
+      return "";
+    }
+  }
 
   async function loadOptions() {
     // Defaults and the local→sync migration live in src/options-defaults.js,

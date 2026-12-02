@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?logo=googlechrome&logoColor=white)
 
-A self-contained Manifest V3 extension that exports the current ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation to a structured Markdown file.
+A self-contained Manifest V3 extension that exports the current ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation to a structured Markdown file or to a single HTML page with its equations drawn as math.
 
 ![Chat Markdown Exporter popup](docs/popup-preview.svg)
 
@@ -27,6 +27,7 @@ A self-contained Manifest V3 extension that exports the current ChatGPT, Claude,
 | Filenames | `slugify` strips all non-ASCII → `chat--<timestamp>.md` for CJK titles. | `sanitizeFilenameSegment` keeps Unicode letters/digits and strips everything Chrome's download API rejects (OS-reserved chars, control/format characters such as emoji ZWJ, leading/trailing `~`/`.`, Windows device names); a name Chrome still rejects falls back to `chat-export-<timestamp>.md`. Filename template (`{site}-{title}-{timestamp}.md`) is user-configurable. |
 | Images & attachments | Dropped silently. | Rendered as `![alt](src)` (or `[image: alt]` when `src` is missing). Gemini generated-file cards keep their filename as a `[Generated file: name]` placeholder; Claude file uploads and artifacts become `[Attachment: name]` / `[Artifact: title (type)]`. Session-local `blob:` images become `[image: alt]`. |
 | Inline visuals | Dropped silently, or their labels and axis ticks leaked into the text. | Charts, diagrams and small apps drawn inside a reply (Claude's inline visuals and connector apps, ChatGPT's charts and learning modules, Gemini's Canvas apps, and any other drawing, canvas or embedded frame) become `[Visual: title (kind)]` placeholders, and the export warns that Markdown cannot hold them. ChatGPT charts keep their subtitle and footnote; learning modules keep their formula and captions. Icons and their hidden titles stay out of the text. |
+| HTML export | None. | **Export HTML** writes one self-contained page from the same extraction as the Markdown: replies rendered from that Markdown (markdown-it), every formula as MathML made by Temml from its TeX source, prompts verbatim, reasoning as a collapsible Thinking section, inline visuals as labelled boxes, light and dark themes, and a contents list of the rounds. The page has no scripts and needs no network apart from the conversation's own images. |
 | Tests | Only synthetic fixtures, custom DOM harness. | Real jsdom for every test; integration tests load the sanitized per-site samples in `tests/fixtures/`. |
 | Options | None. | `chrome.storage.sync`-backed options page (settings roam across signed-in Chrome profiles): include-thinking toggle, optional bold round and role labels (off by default), filename template with live preview, Save As toggle. |
 
@@ -55,9 +56,11 @@ User prompts are exported verbatim — line breaks, indentation, and any Markdow
 
 Math is exported as TeX, `$…$` inline and a `$$` block for each display equation, taken from the source each site embeds (KaTeX or MathJax annotations, or the site's own math attributes). Kimi shows its formulas without that source, so right before an export a small script reads it from the Kimi page itself; it only adds two data attributes to the formula elements. A formula with no source at all is exported as its flattened text, and the export says so. With **Include thinking** on, reasoning is exported as a quote headed **Thinking**, set apart from the answer.
 
+**Export HTML** saves the same conversation as one `.html` file to read in a browser. Each formula is drawn as math (MathML, converted from its TeX source by [Temml](https://temml.org)), so the page needs no script and no network, renders the same offline, and also shows in previews that run no scripts (such as Quick Look on iPhone and iPad). The TeX source of each formula stays in the page. Replies are rendered from the exported Markdown with [markdown-it](https://github.com/markdown-it/markdown-it); your prompts appear as you typed them; reasoning (with **Include thinking**) is a collapsible **Thinking** section; and the page follows the system's light or dark theme. Inline visuals are labelled boxes for now. Images load from the web when the page is opened, as they did in the conversation. Both libraries ship inside the extension (`vendor/`) and are injected into the tab only for an HTML export.
+
 Configure defaults via the **Options** link in the popup (or `chrome://extensions` → Details → Extension options).
 
-Very large conversations are bounded by Chrome extension message limits (the Markdown crosses `chrome.runtime.sendMessage` twice: page → worker → offscreen document); the no-build architecture does not provide an unbounded streaming download path.
+Very large conversations are bounded by Chrome extension message limits (the Markdown or HTML crosses `chrome.runtime.sendMessage` twice: page → worker → offscreen document); the no-build architecture does not provide an unbounded streaming download path.
 
 ## Verify
 
@@ -68,6 +71,8 @@ npm run check
 ```
 
 `npm run icons` regenerates the PNG icon set from `scripts/generate-icons.js`.
+`npm run vendor` copies the pinned markdown-it and Temml builds from `node_modules` into `vendor/`
+(`npm run check` fails if the two differ).
 `npm run package` builds `dist/chat-md-exporter-v2/` and `dist/chat-md-exporter-v2-<version>.zip`
 (runtime files only; `dist/` is git-ignored).
 `npm run scan -- <file>` checks a saved conversation capture for identity/token leaks
@@ -86,15 +91,21 @@ chat-md-exporter-v2/
 │   ├── check-extension.js
 │   ├── generate-icons.js
 │   ├── package-extension.js
-│   └── scan-leaks.js
+│   ├── scan-leaks.js
+│   └── vendor-libs.js            # copies markdown-it and Temml into vendor/
 ├── src/
 │   ├── background.js
 │   ├── content-script.js
 │   ├── exporter-core.js
+│   ├── html-export.js            # renders the HTML export page
 │   ├── options-defaults.js
 │   └── page-math-sources.js      # runs in the Kimi page: copies formula TeX sources into the DOM
+├── vendor/
+│   ├── markdown-it/              # markdown-it 15 (MIT): Markdown to HTML
+│   └── temml/                    # Temml 0.14 (MIT): TeX to MathML, with its stylesheet and font
 └── tests/
     ├── dom-helpers.js
+    ├── html-helpers.js           # loads vendor/ as the tab does
     ├── background.test.js
     ├── collector.test.js         # scroll capture: identity, ordering, lazy history
     ├── exporter-core.test.js
@@ -103,6 +114,7 @@ chat-md-exporter-v2/
     ├── layouts-2026-10.test.js   # ChatGPT and Claude layouts of 2026-10
     ├── visuals-2026-12.test.js   # inline charts, diagrams and apps (placeholders)
     ├── page-math-sources.test.js # Kimi formula sources read from the page
+    ├── html-export.test.js       # the HTML export: MathML, safety, every fixture
     └── fixtures/                 # synthetic per-site DOMs for the integration tests
         ├── chatgpt-sample.html
         ├── chatgpt-2026-10-sample.html
@@ -129,7 +141,8 @@ automatically when no capture is present.
 The extension runs entirely in your browser. It reads only the conversation on the active
 tab when you click **Export Markdown**, writes the result straight to a local download, and
 sends nothing to any server. It requests no host permissions — only `activeTab`, `scripting`,
-`downloads`, `storage`, and `offscreen`.
+`downloads`, `storage`, and `offscreen`. An exported HTML page runs no script (its Content
+Security Policy allows none); opening it loads only the conversation's images from the web.
 
 ## Contributing
 

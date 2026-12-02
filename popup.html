@@ -9,7 +9,10 @@
   <body>
     <main>
       <h1>Chat Markdown Exporter</h1>
-      <button id="export-button" type="button">Export Markdown</button>
+      <div class="actions">
+        <button id="export-button" type="button">Export Markdown</button>
+        <button id="export-html-button" type="button" title="One self-contained HTML page: equations drawn as math, no scripts">Export HTML</button>
+      </div>
       <p id="status" role="status" aria-live="polite">Open a ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation, then export.</p>
       <details id="warnings-panel" hidden>
         <summary>Warnings <span id="warnings-count" aria-hidden="true"></span></summary>

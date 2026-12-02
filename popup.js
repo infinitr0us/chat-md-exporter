@@ -1,5 +1,10 @@
 (function initPopup() {
   const button = document.getElementById("export-button");
+  const htmlButton = document.getElementById("export-html-button");
+  const buttons = [
+    { element: button, format: "markdown", label: "Export Markdown" },
+    { element: htmlButton, format: "html", label: "Export HTML" },
+  ].filter((entry) => entry.element);
   const status = document.getElementById("status");
   const warningsPanel = document.getElementById("warnings-panel");
   const warningsCount = document.getElementById("warnings-count");
@@ -29,8 +34,12 @@
   };
   chrome.runtime.onMessage.addListener(progressListener);
 
-  button.addEventListener("click", async () => {
-    setBusy(true);
+  for (const entry of buttons) {
+    entry.element.addEventListener("click", () => startExport(entry));
+  }
+
+  async function startExport(entry) {
+    setBusy(entry);
     setStatus("Preparing export...");
     setWarnings([]);
 
@@ -51,7 +60,7 @@
       // (or the Save As dialog taking focus) cannot abort it mid-scan.
       let response;
       try {
-        response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id });
+        response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id, format: entry.format });
       } catch (error) {
         const text = String(error && error.message);
         // The worker stopped while the export was under way.
@@ -84,13 +93,16 @@
     } catch (error) {
       setStatus(error && error.message ? error.message : String(error));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
-  });
+  }
 
-  function setBusy(isBusy) {
-    button.disabled = isBusy;
-    button.textContent = isBusy ? "Exporting..." : "Export Markdown";
+  // Both buttons are disabled while one export runs; the one clicked says so.
+  function setBusy(active) {
+    for (const entry of buttons) {
+      entry.element.disabled = Boolean(active);
+      entry.element.textContent = active === entry ? "Exporting..." : entry.label;
+    }
   }
 
   function setStatus(message) {

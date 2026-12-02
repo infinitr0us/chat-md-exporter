@@ -38,6 +38,12 @@ const RUNTIME_FILES = [
   "src/exporter-core.js",
   "src/options-defaults.js",
   "src/page-math-sources.js",
+  "src/html-export.js",
+  "vendor/markdown-it/markdown-it.min.js",
+  "vendor/markdown-it/LICENSE",
+  "vendor/temml/temml.min.js",
+  "vendor/temml/temml-assets.js",
+  "vendor/temml/LICENSE",
 ];
 
 function referencedFiles() {
@@ -51,7 +57,7 @@ function referencedFiles() {
   ]);
   // Files the service worker injects into tabs.
   const background = fs.readFileSync(path.join(root, manifest.background.service_worker), "utf8");
-  for (const match of background.matchAll(/"((?:src\/)?[\w-]+\.js)"/g)) {
+  for (const match of background.matchAll(/"((?:(?:src|vendor)\/)?[\w./-]+\.js)"/g)) {
     if (fs.existsSync(path.join(root, match[1]))) refs.add(match[1]);
   }
   // Scripts and stylesheets the extension pages load.
