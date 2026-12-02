@@ -1290,7 +1290,8 @@
     const size = (name) => {
       const parsed = parseFloat(attr(node, name));
       const declared = Number.isFinite(parsed) ? parsed : name === "width" ? 300 : 150;
-      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)px`, "i").exec(attr(node, "style"));
+      // A pixel length, or a unitless 0 (not % or em).
+      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)(?:px)?\\s*(?:;|$)`, "i").exec(attr(node, "style"));
       return css ? Math.min(declared, Number(css[1])) : declared;
     };
     if (attr(node, "aria-hidden") === "true" || isHiddenElement(node) || size("width") < 100 || size("height") < 100) {
@@ -1306,7 +1307,8 @@
   function describeFrame(node) {
     // 0x0 and 1x1 frames (by attribute or inline style) are trackers and loaders.
     const tiny = (name) => {
-      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)px`, "i").exec(attr(node, "style"));
+      // A pixel length, or a unitless 0 (not % or em).
+      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)(?:px)?\\s*(?:;|$)`, "i").exec(attr(node, "style"));
       return parseFloat(attr(node, name)) <= 2 || (css !== null && Number(css[1]) <= 2);
     };
     if (attr(node, "aria-hidden") === "true" || isHiddenElement(node) || tiny("width") || tiny("height")) {
@@ -2491,6 +2493,8 @@
         element.hasAttribute("hidden") ? "hidden" : "", attr(element, "aria-hidden"),
         /display\s*:\s*none|visibility\s*:\s*hidden/i.test(attr(element, "style")) ? "styled-hidden" : "",
         attr(element, "width"), attr(element, "height"), attr(element, "data-conversation-learning-type"),
+        // Covers what the attributes above miss: a hidden ancestor, inline sizes.
+        isExportedVisual(element) ? "visual" : "",
       ].join("\u0000"))
       .join("\u0001");
     return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}:${visuals.length}:${hashString(visuals)}`;

@@ -395,6 +395,7 @@ test("Review: hidden, tiny and CSS-sized drawings and frames are not visuals", (
     `<p>Answer</p><div hidden><iframe title="Preview"></iframe></div><iframe style="visibility:hidden" title="Loader"></iframe>
      <canvas hidden aria-label="Working copy"></canvas><canvas width="128" height="128" style="width:16px;height:16px"></canvas>
      <iframe width="0" height="0" title="Pixel"></iframe><iframe style="width:0px;height:0px" title="CssZero"></iframe>
+     <iframe style="width: 0; height: 0" title="Unitless"></iframe>
      <svg width="24" height="24"><circle r="10"/><text>YL</text></svg>`,
   );
   assert.equal(hidden.markdown, "Answer");
@@ -434,4 +435,32 @@ test("Review: the collector refreshes a turn whose untitled frame mounts late", 
   const conversation = extract(document, url, { snapshots: collected.snapshots });
   assert.equal(conversation.messages[1].markdown, "Result\n\n[Visual: embedded content (embedded page)]");
   assert.deepEqual(conversation.warnings, [ONE_VISUAL]);
+});
+
+test("Review: the collector refreshes a turn whose frame is unhidden by its wrapper", async (t) => {
+  const url = "https://chatgpt.com/c/unhidden-frame";
+  const document = loadHtml(
+    t,
+    `<div data-message-author-role="user" data-message-id="m1"><div class="whitespace-pre-wrap">Plot it.</div></div>
+     <div data-message-author-role="assistant" data-message-id="m2"><div class="markdown prose"><p>Result</p><div id="wrap" hidden><iframe title="Final"></iframe></div></div></div>`,
+    url,
+  );
+  const scroller = { scrollHeight: 1000, clientHeight: 400, scrollTop: 0 };
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+  let shown = false;
+  const collected = await exporter.collectVirtualizedConversation({
+    document,
+    window: { innerHeight: 400, scrollTo(_left, top) { scroller.scrollTop = top; } },
+    delayMs: 0,
+    stableSteps: 2,
+    onProgress(info) {
+      if (info.phase === "start" && !shown) {
+        shown = true;
+        document.getElementById("wrap").removeAttribute("hidden");
+      }
+    },
+  });
+  assert.ok(shown, "the wrapper must have been unhidden during the scan");
+  const conversation = extract(document, url, { snapshots: collected.snapshots });
+  assert.equal(conversation.messages[1].markdown, "Result\n\n[Visual: Final (embedded page)]");
 });
