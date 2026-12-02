@@ -65,8 +65,9 @@
     // Claude icons (e.g. the code block's Copy button) are icon-font glyphs:
     // private-use characters that would leak into the text as junk.
     "[data-cds='Icon']",
-    // ChatGPT's "Give feedback" button beside a learning module (2026-12).
-    "[data-conversation-component] ~ * [data-slot='popover-trigger']",
+    // ChatGPT's "Give feedback" button, in the element right after a learning
+    // module (2026-12).
+    "[data-conversation-component='learning'] + div > button[data-slot='popover-trigger']",
   ];
 
   // Thinking/tool-call/reasoning blocks. Stripped by default; preserved when the
@@ -143,6 +144,8 @@
   // ("\" + newline) at the end, so a break at a block's edge can be dropped
   // without confusing it with a literal trailing backslash in the text.
   const HARD_BREAK = "\u0002";
+  // Edge of an inline visual label; see finalizeVisualEdges.
+  const VISUAL_EDGE = "\u0003";
   const CORE_VERSION = 9;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
@@ -530,7 +533,7 @@
     // Artifact cards sit beside the Markdown segments; their content lives in a
     // side panel that is not in the conversation DOM, so keep a placeholder in
     // document order rather than dropping all trace of the deliverable.
-    const markdownSegments = dedupeContained(
+    const proseSegments = dedupeContained(
       uniqueNodes(
         queryAll(
           container,
@@ -539,13 +542,21 @@
             "[data-is-streaming] .standard-markdown",
             `.font-claude-response ${CLAUDE_ARTIFACT_SELECTOR}`,
             `[data-is-streaming] ${CLAUDE_ARTIFACT_SELECTOR}`,
-            // Inline visuals sit between the Markdown segments too (2026-12).
-            `.font-claude-response ${CLAUDE_APP_ROW_SELECTOR}`,
-            `[data-is-streaming] ${CLAUDE_APP_ROW_SELECTOR}`,
           ].join(", "),
         ),
       ).filter(hasSubstantiveContent),
-    ).sort(compareNodePosition);
+    );
+    // Inline visuals (2026-12) sit between the Markdown segments. They join the
+    // segment list only beside real segments: a reply without them falls back to
+    // its response root below, which keeps both its prose and its visuals. A row
+    // inside a status or thinking panel belongs to that panel.
+    const appRows = proseSegments.length === 0
+      ? []
+      : queryAll(container, `.font-claude-response ${CLAUDE_APP_ROW_SELECTOR}, [data-is-streaming] ${CLAUDE_APP_ROW_SELECTOR}`).filter(
+        (row) => !closestWithin(row.parentElement, THINKING_REMOVABLE_SELECTORS.join(", "), container),
+      );
+    const markdownSegments = dedupeContained(uniqueNodes([...proseSegments, ...appRows])).sort(compareNodePosition);
+    const isSegmentContent = (node) => matchesSelector(node, CLAUDE_APP_ROW_SELECTOR) || hasSubstantiveContent(node);
 
     if (renderOptions.includeThinking) {
       const responseNode = queryOne(container, ".font-claude-response, [data-is-streaming]");
@@ -555,7 +566,7 @@
       const thinkingRoot = responseNode || container;
       const thinkingSegments = queryAll(thinkingRoot, THINKING_REMOVABLE_SELECTORS.join(", "));
       const allSegments = dedupeContained(
-        uniqueNodes([...markdownSegments, ...thinkingSegments]).filter(hasSubstantiveContent),
+        uniqueNodes([...markdownSegments, ...thinkingSegments]).filter(isSegmentContent),
       );
       if (allSegments.length > 0) {
         return allSegments.slice().sort(compareNodePosition);
@@ -781,7 +792,7 @@
     // Code is still opaque here, so heading detection only ever sees prose.
     const nested = normalizeMessageHeadings(closeUnterminatedFence(body), renderOptions.boldTurnLabels);
     // Trim blank lines only: leading spaces of verbatim user text are content.
-    return expandCodePlaceholders(finalizeHardBreaks(nested), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+    return expandCodePlaceholders(finalizeVisualEdges(finalizeHardBreaks(nested)), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
   }
 
   // Verbatim user text can open a fence it never closes (a truncated paste);
@@ -799,6 +810,17 @@
     }
     // Close it inside the same container (blockquote / list item) it opened in.
     return fence ? `${markdown}\n${fence.prefix}${fence.character.repeat(fence.length)}` : markdown;
+  }
+
+  // Two inline visual labels that touch get one space between them, as does a
+  // label that touches a word ("Inline<iframe>tail"); every other edge marker
+  // disappears.
+  function finalizeVisualEdges(markdown) {
+    return String(markdown || "")
+      .replace(/\u0003\u0003/g, " ")
+      .replace(/([\p{L}\p{N}])\u0003/gu, "$1 ")
+      .replace(/\u0003([\p{L}\p{N}])/gu, " $1")
+      .replace(/\u0003/g, "");
   }
 
   function finalizeHardBreaks(markdown) {
@@ -1094,9 +1116,12 @@
   // Gemini: a Canvas entry (an app preview in a frame, or a document chip).
   const GEMINI_CANVAS_SELECTOR = "immersive-entry-chip";
   const VISUAL_SKIP = { skip: true };
+  const MATH_SOURCE_SELECTOR = ".katex, math, mjx-container, [data-latex], [data-tex], [data-math], [data-math-source]";
 
-  // A placeholder description for a visual block, VISUAL_SKIP for a drawing with
-  // nothing to say (an icon), or null when the node is not a visual.
+  // A placeholder description for a visual, VISUAL_SKIP for a drawing with
+  // nothing to say (an icon, a hidden element), or null when the node is not a
+  // visual. Site blocks (block: true) stand as paragraphs of their own; a generic
+  // drawing is phrasing content and keeps its place inside a sentence or link.
   function describeVisual(node) {
     if (matchesSelector(node, CLAUDE_APP_ROW_SELECTOR)) {
       return describeClaudeAppRow(node);
@@ -1127,15 +1152,25 @@
     // reads "Used <app>: <tool title>".
     const frame = queryOne(node, "iframe");
     const toolRow = queryOne(node, "[data-testid='tool-cell-row']");
+    // The tool row's label is its first text-bearing leaf (a status badge may follow).
+    const rowLabel = toolRow
+      ? [toolRow, ...queryAll(toolRow, "*")].find((element) => element.children.length === 0 && cleanInline(element.textContent).length > 0)
+      : null;
     const label = cleanInline(
-      (frame && attr(frame, "title")) || (toolRow ? String(toolRow.textContent || "").replace(/^\s*Used\s+/i, "") : ""),
+      (frame && attr(frame, "title")) || (rowLabel ? String(rowLabel.textContent || "").replace(/^\s*Used\s+/i, "") : ""),
     );
-    const nameNode = queryOne(node, "[id^='mcp-app-frame-name-']");
-    const split = /^([^:]{1,60}):\s*(.+)$/.exec(label);
+    const appName = cleanInline((queryOne(node, "[id^='mcp-app-frame-name-']") || {}).textContent || "");
+    // With the app's name known, only its own "<app>: " prefix is stripped, so a
+    // title that has a colon of its own stays whole.
+    const prefix = appName ? `${appName}:` : "";
+    const split = appName
+      ? (label.startsWith(prefix) ? [label, appName, label.slice(prefix.length).trim()] : null)
+      : /^([^:]{1,60}):\s*(.+)$/.exec(label);
     return {
       title: split ? split[2] : label,
-      kind: cleanInline((nameNode && nameNode.textContent) || (split ? split[1] : "")),
+      kind: appName || (split ? cleanInline(split[1]) : ""),
       details: [],
+      block: true,
     };
   }
 
@@ -1143,7 +1178,8 @@
     const type = attr(node, "data-conversation-learning-type") || "learning module";
     // The headline formula and the caption lines are the module's text at its
     // current setting; the controls and the drawing are left out.
-    const formula = queryAll(node, "[role='math']").find(
+    // queryAll is in document order, so the first match is the outermost one.
+    const formula = queryAll(node, "[role='math'], .katex").find(
       (math) => !closestWithin(math, "[data-learning-block-caption-line], [data-input-selector-group], .control-panel", node),
     );
     const captions = queryAll(node, "[data-learning-block-caption-line]");
@@ -1151,83 +1187,186 @@
       title: humanizeIdentifier(type),
       kind: "interactive module",
       details: [...(formula ? [{ node: formula, math: true }] : []), ...captions.map((caption) => ({ node: caption }))],
+      block: true,
     };
   }
 
   function describeChatGptChart(node) {
     const section = queryOne(node, "section") || node;
+    // The header holds the title and the subtitle; a first child that holds the
+    // plot itself (no header) must not lend its axis labels as a title.
     const header = section.firstElementChild;
-    const heading = header ? directChildren(header).find((child) => child.localName !== "p") : null;
+    const isHeader = header && !matchesSelector(header, "[role='img']") && !queryOne(header, "[role='img'], svg, canvas, ul, button");
+    const heading = isHeader ? directChildren(header).find((child) => child.localName !== "p") : null;
     const figure = queryOne(node, "[role='img'][aria-label]");
+    // The section names its title element (aria-labelledby); the header and the
+    // figure's label are fallbacks.
     const title = cleanInline(
-      (heading && heading.textContent) || (figure ? attr(figure, "aria-label").replace(/\s+chart$/i, "") : ""),
+      labelledByText(section) || (heading && heading.textContent) || (figure ? attr(figure, "aria-label").replace(/\s+chart$/i, "") : ""),
     );
     // Subtitle and footnote; the axis ticks, legend and the screen-reader list of
     // data points stay out.
     const notes = queryAll(section, "p").filter(
       (paragraph) => !closestWithin(paragraph, "[role='img'], .sr-only, [data-block-actions]", section),
     );
-    return { title, kind: "chart", details: notes.map((paragraph) => ({ node: paragraph })) };
+    return { title, kind: "chart", details: notes.map((paragraph) => ({ node: paragraph })), block: true };
   }
 
   function describeGeminiCanvas(node) {
     const frame = queryOne(node, "iframe");
     const titleNode = queryOne(node, ".title") || queryOne(node, "[data-test-id*='title']");
+    // An app shows a preview frame, or its code editor while the Code tab is open.
+    const isApp = frame || queryOne(node, "web-preview, xap-code-editor, [value='code']");
     return {
       title: cleanInline((titleNode && titleNode.textContent) || (frame && attr(frame, "title")) || ""),
-      kind: frame || queryOne(node, "web-preview") ? "Canvas app" : "Canvas",
+      kind: isApp ? "Canvas app" : "Canvas",
       details: [],
+      block: true,
     };
   }
 
   function describeInlineSvg(node) {
-    if (attr(node, "aria-hidden") === "true") {
+    // MathJax's SVG output is an equation, not a drawing: leave it to the math
+    // path (and, without a TeX source, to its readable title).
+    if (closestWithin(node, "[class*='MathJax'], [class*='mathjax']", null)) {
+      return null;
+    }
+    if (attr(node, "aria-hidden") === "true" || isHiddenElement(node)) {
       return VISUAL_SKIP;
     }
-    const titleNode = directChildren(node).find((child) => child.localName === "title");
-    const name = cleanInline(attr(node, "aria-label") || (titleNode && titleNode.textContent) || "");
+    // An explicitly small drawing is an icon, even one with a letter in it (an
+    // avatar's initials, a file-type badge).
+    const width = parseFloat(attr(node, "width"));
+    const height = parseFloat(attr(node, "height"));
+    if (width < 48 || height < 32) {
+      return VISUAL_SKIP;
+    }
+    const name = labelledByText(node) || cleanInline(attr(node, "aria-label") || svgTitle(node));
     // A drawing with text of its own (labels, axes) is a chart or a diagram; so is
-    // one with an accessible name and enough shapes. Anything else is an icon,
-    // whose <title> must not leak into the prose.
-    const drawsText = queryAll(node, "text, foreignObject").some((element) => cleanInline(element.textContent).length > 0);
+    // a named image with enough shapes or a large drawing area. Anything else is
+    // an icon, whose <title> must not leak into the prose.
+    const drawsText = queryAll(node, "text, foreignObject").some(
+      (element) => cleanInline(element.textContent).length > 0 && !closestWithin(element, "defs, symbol, clipPath, mask", node),
+    );
     const shapes = queryAll(node, "path, rect, circle, ellipse, line, polyline, polygon").length;
-    if (!drawsText && !(name && attr(node, "role") === "img" && shapes >= 5)) {
+    const large = width >= 100 && height >= 60;
+    if (!drawsText && !(name && attr(node, "role") === "img" && (shapes >= 5 || large))) {
       return VISUAL_SKIP;
     }
     return { title: name || "drawing", kind: "", details: [] };
   }
 
+  function svgTitle(node) {
+    const titleNode = directChildren(node).find((child) => child.localName === "title");
+    return titleNode ? titleNode.textContent || "" : "";
+  }
+
+  // The text of the elements an aria-labelledby names, looked up in the node's
+  // own tree first (a detached snapshot), then in the page.
+  function labelledByText(node) {
+    const ids = attr(node, "aria-labelledby").trim().split(/\s+/).filter(Boolean);
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    return cleanInline(
+      ids
+        .map((id) => {
+          const selector = `[id="${id.replace(/["\\]/g, "\\$&")}"]`;
+          const target = (root && root !== node && typeof root.querySelector === "function" && root.querySelector(selector)) ||
+            (typeof node.querySelector === "function" && node.querySelector(selector)) ||
+            (node.ownerDocument && node.ownerDocument.getElementById(id));
+          return target ? cleanInline(target.textContent || "") : "";
+        })
+        .filter(Boolean)
+        .join(" "),
+    );
+  }
+
   function describeCanvas(node) {
-    const size = (name) => (node.hasAttribute(name) ? Number(attr(node, name)) : 150);
-    // Small canvases are animated icons and avatars, not content.
-    if (attr(node, "aria-hidden") === "true" || size("width") < 100 || size("height") < 100) {
+    // Small canvases are animated icons and avatars, not content. An inline CSS
+    // size is what is displayed, whatever the backing store's size.
+    const size = (name) => {
+      const parsed = parseFloat(attr(node, name));
+      const declared = Number.isFinite(parsed) ? parsed : name === "width" ? 300 : 150;
+      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)px`, "i").exec(attr(node, "style"));
+      return css ? Math.min(declared, Number(css[1])) : declared;
+    };
+    if (attr(node, "aria-hidden") === "true" || isHiddenElement(node) || size("width") < 100 || size("height") < 100) {
       return VISUAL_SKIP;
     }
-    return { title: cleanInline(attr(node, "aria-label") || attr(node, "title")) || "canvas drawing", kind: "", details: [] };
+    // Fallback content is the author's own text alternative (a caption, a link
+    // to the data): keep it after the placeholder.
+    const hasFallback = cleanInline(node.textContent || "").length > 0 || queryOne(node, "img, a[href]");
+    const details = hasFallback ? [{ node, children: true }] : [];
+    return { title: cleanInline(attr(node, "aria-label") || attr(node, "title")) || "canvas drawing", kind: "", details };
   }
 
   function describeFrame(node) {
-    if (node.hasAttribute("hidden") || attr(node, "aria-hidden") === "true" || /display\s*:\s*none/i.test(attr(node, "style"))) {
+    // 0x0 and 1x1 frames (by attribute or inline style) are trackers and loaders.
+    const tiny = (name) => {
+      const css = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)px`, "i").exec(attr(node, "style"));
+      return parseFloat(attr(node, name)) <= 2 || (css !== null && Number(css[1]) <= 2);
+    };
+    if (attr(node, "aria-hidden") === "true" || isHiddenElement(node) || tiny("width") || tiny("height")) {
       return VISUAL_SKIP;
     }
     return { title: cleanInline(attr(node, "title")) || "embedded content", kind: "embedded page", details: [] };
   }
 
+  // Hidden by an attribute or an inline style on the element or an ancestor (up
+  // to the page, or to the root of a detached snapshot).
+  function isHiddenElement(node) {
+    for (let current = node; current && current.nodeType === ELEMENT_NODE; current = current.parentElement) {
+      if (current.hasAttribute("hidden") || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(attr(current, "style"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function renderVisual(visual, state) {
     state.renderStats.visuals = (state.renderStats.visuals || 0) + 1;
-    const label = `[Visual: ${escapeLinkLabel(visual.title || "untitled")}${visual.kind ? ` (${escapeLinkLabel(visual.kind)})` : ""}]`;
+    const label = `[Visual: ${visualLabelText(visual.title || "untitled")}${visual.kind ? ` (${visualLabelText(visual.kind)})` : ""}]`;
     const details = visual.details
       .map((detail) => {
         if (detail.math) {
-          const katex = queryOne(detail.node, ".katex") || detail.node;
-          const math = readMath(katex, state);
-          const tex = (math && math.tex) || normalizeTex(attr(detail.node, "aria-label"));
-          return tex ? formatMath(tex, true).trim() : "";
+          return renderVisualFormula(detail.node, state);
         }
-        return cleanMessageMarkdown(nodeToMarkdown(detail.node, state)).trim();
+        const markdown = detail.children ? renderChildren(detail.node, state) : nodeToMarkdown(detail.node, state);
+        return cleanMessageMarkdown(markdown).trim();
       })
       .filter(Boolean);
+    if (!visual.block) {
+      // Phrasing content: the label stays inside its sentence, link or emphasis.
+      // Its edges are marked so finalizeVisualEdges can keep two adjacent
+      // drawings apart ("[...] [...]", not a "[...][...]" reference link).
+      const inline = `${VISUAL_EDGE}${label}${VISUAL_EDGE}`;
+      return details.length > 0 ? `${inline}\n\n${details.join("\n\n")}\n\n` : inline;
+    }
     return `\n${[label, ...details].join("\n\n")}\n\n`;
+  }
+
+  // One line of literal text: a title must not open emphasis, HTML, a link or a
+  // heading of its own. Icon-font glyphs (private-use characters) are dropped.
+  function visualLabelText(value) {
+    const text = cleanInline(String(value || "").replace(/\p{Co}/gu, "").replace(/\s+/g, " "));
+    return escapeLinkLabel(escapeMarkdownText(text, () => false));
+  }
+
+  // A module's headline formula: its TeX source, else the TeX in its accessible
+  // name, else (with the usual notice) its flattened text.
+  function renderVisualFormula(node, state) {
+    const target = isMathCandidate(node) ? node : queryOne(node, MATH_SOURCE_SELECTOR) || node;
+    const notices = [];
+    const math = readMath(target, { ...state, warnings: notices });
+    const tex = (math && math.tex) || normalizeTex(attr(node, "aria-label"));
+    if (tex) {
+      // Display math cannot sit in a table cell.
+      return formatMath(tex, !state.inTable).trim();
+    }
+    if (math && math.fallbackText) {
+      state.warnings.push(...notices);
+      return escapeMarkdownText(normalizeText(math.fallbackText), () => false);
+    }
+    return "";
   }
 
   // "CIRCLE_AREA" -> "Circle area".
@@ -1272,7 +1411,10 @@
           if (sibling.localName === "br" || BLOCK_TAGS.has(sibling.localName)) {
             return true;
           }
-          if (/\S/.test(sibling.textContent || "")) {
+          // A drawing that renders nothing (an icon, whose <title> is text) does
+          // not move the line on.
+          const rendersNothing = /^(?:svg|canvas|iframe)$/.test(sibling.localName) && describeVisual(sibling) === VISUAL_SKIP;
+          if (!rendersNothing && /\S/.test(sibling.textContent || "")) {
             return false;
           }
         } else if (sibling.nodeType === TEXT_NODE && /\S/.test(sibling.nodeValue || "")) {
@@ -1883,10 +2025,12 @@
     if (!href || /^javascript:/i.test(href)) {
       return rendered;
     }
+    // An icon-only link keeps its accessible name (the icon itself renders nothing).
+    const accessible = rendered ? "" : cleanInline(attr(node, "aria-label") || attr(node, "title"));
     // An image inside a link is already valid Markdown; escaping its brackets
     // would break it.
     const label = !rendered
-      ? escapeLinkLabel(href)
+      ? escapeLinkLabel(accessible ? escapeMarkdownText(accessible, () => false) : href)
       : /^!\[/.test(rendered)
         ? rendered
         : escapeLinkLabel(rendered);
@@ -2232,12 +2376,14 @@
   function textSignature(node, prefix) {
     let text = normalizeText(node.textContent || "").trim().slice(0, 240);
     if (text.length === 0) {
-      // Image and math sources can be substantive without any text. Equal
-      // content still needs the collector's neighbour proof, so keep :t:.
-      const sources = [node, ...queryAll(node, "img, [data-latex], [data-tex], [data-math], [data-math-source]")]
+      // Image, math and visual sources can be substantive without any text.
+      // Equal content still needs the collector's neighbour proof, so keep :t:.
+      const sources = [node, ...queryAll(node, "img, [data-latex], [data-tex], [data-math], [data-math-source], iframe, canvas")]
         .map((element) => matchesSelector(element, "img")
           ? ["img", attr(element, "src"), attr(element, "data-src"), attr(element, "alt"), attr(element, "title")]
-          : ["math", attr(element, "data-latex"), attr(element, "data-tex"), attr(element, "data-math"), attr(element, "data-math-source")])
+          : matchesSelector(element, "iframe, canvas")
+            ? (isExportedVisual(element) ? [element.localName, "visual", attr(element, "title"), attr(element, "aria-label"), attr(element, "src")] : [""])
+            : ["math", attr(element, "data-latex"), attr(element, "data-tex"), attr(element, "data-math"), attr(element, "data-math-source")])
         .filter((source) => source.slice(1).some((value) => value.trim()));
       if (sources.length === 0) return "";
       text = JSON.stringify(sources);
@@ -2332,10 +2478,18 @@
     // Link destinations are exported but not part of the text (a citation chip
     // can get its final URL after it first renders).
     const links = withRoot("a[href]").map((link) => attr(link, "href")).join("\u0001");
-    // A visual's frame (and its title, the placeholder's label) can appear after
-    // the reply's text has settled.
-    const frames = withRoot("iframe").map((frame) => attr(frame, "title")).join("\u0001");
-    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}:${frames.length}:${hashString(frames)}`;
+    // A visual (a frame, a canvas, a drawing, a site's visual block) can mount,
+    // become visible or get its label after the reply's text has settled. One
+    // record per element, so an untitled frame still counts.
+    const visuals = withRoot(`iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
+      .map((element) => [
+        element.localName, attr(element, "title"), attr(element, "aria-label"), attr(element, "aria-labelledby"),
+        element.hasAttribute("hidden") ? "hidden" : "", attr(element, "aria-hidden"),
+        /display\s*:\s*none|visibility\s*:\s*hidden/i.test(attr(element, "style")) ? "styled-hidden" : "",
+        attr(element, "width"), attr(element, "height"), attr(element, "data-conversation-learning-type"),
+      ].join("\u0000"))
+      .join("\u0001");
+    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}:${visuals.length}:${hashString(visuals)}`;
   }
 
   async function collectVirtualizedConversation(options = {}) {
@@ -3001,14 +3155,23 @@
     return unique;
   }
 
-  // Text, math source, an image, or a visual's frame (an image-only or
-  // visual-only segment is still content).
+  // Text, math source, an image, or a visible frame or canvas that exports as a
+  // visual (an image-only or visual-only segment is still content; a hidden
+  // loader frame is not).
   function hasSubstantiveContent(node) {
     return (
       cleanInline(node && node.textContent).length > 0 ||
-      matchesSelector(node, "img, iframe") ||
-      queryAll(node, "[data-latex], [data-tex], [data-math], annotation[encoding*='tex'], img, iframe").length > 0
+      matchesSelector(node, "img") ||
+      queryAll(node, "[data-latex], [data-tex], [data-math], annotation[encoding*='tex'], img").length > 0 ||
+      [node, ...queryAll(node, "iframe, canvas")].some(
+        (element) => matchesSelector(element, "iframe, canvas") && isExportedVisual(element),
+      )
     );
+  }
+
+  function isExportedVisual(element) {
+    const visual = describeVisual(element);
+    return Boolean(visual) && visual !== VISUAL_SKIP;
   }
 
   function dedupeContained(nodes) {

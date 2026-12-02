@@ -220,7 +220,8 @@ test("Generic visuals: a large canvas and a visible frame are visuals; small or 
     t,
     `<p>Plot:</p><canvas width="600" height="300" aria-label="Orbit plot"></canvas><iframe title="Orbit sandbox" src="https://example.com/embed"></iframe>`,
   );
-  assert.equal(visible.markdown, "Plot:\n\n[Visual: Orbit plot]\n\n[Visual: Orbit sandbox (embedded page)]");
+  // Drawings are phrasing content: adjacent ones share a paragraph, one space apart.
+  assert.equal(visible.markdown, "Plot:\n\n[Visual: Orbit plot] [Visual: Orbit sandbox (embedded page)]");
   assert.deepEqual(visible.warnings, [TWO_VISUALS]);
 
   const hidden = assistantMarkdown(
@@ -229,4 +230,198 @@ test("Generic visuals: a large canvas and a visible frame are visuals; small or 
   );
   assert.equal(hidden.markdown, "Text only.");
   assert.deepEqual(hidden.warnings, []);
+});
+
+// Regressions found by the Codex and Gemini reviews of the first version.
+
+function claudeExport(t, body, options = {}) {
+  const url = "https://claude.ai/chat/review-regressions";
+  const document = loadHtml(t, body, url);
+  return extract(document, url, options);
+}
+
+test("Review: a hidden frame in an empty Claude wrapper does not hide the real turns", (t) => {
+  const conversation = claudeExport(
+    t,
+    `<div data-testid="turn"><div data-is-streaming="false"><iframe hidden title="Loader"></iframe></div></div>
+     <div data-testid="user-message">Question</div><div data-is-streaming="false"><p>Answer</p></div>`,
+  );
+  assert.deepEqual(conversation.messages, [
+    { role: "User", markdown: "Question" },
+    { role: "Assistant", markdown: "Answer" },
+  ]);
+  assert.deepEqual(conversation.warnings, []);
+});
+
+test("Review: a Claude app row keeps the reply's prose around it, and stays out of thinking panels", (t) => {
+  // Without .standard-markdown segments the reply falls back to its root.
+  const unwrapped = claudeExport(
+    t,
+    `<div data-testid="transcript-row" data-turn-key="r1"><div data-is-streaming="false">
+       <p>Before.</p><div data-mcp-app-row><iframe title="Sketch: Load"></iframe></div><p>After.</p>
+     </div></div>`,
+  );
+  assert.equal(unwrapped.messages[0].markdown, "Before.\n\n[Visual: Load (Sketch)]\n\nAfter.");
+
+  const panel = `<div data-testid="transcript-row" data-turn-key="r2"><div data-is-streaming="false">
+       <div data-cds="TurnStatus"><div data-mcp-app-row><iframe title="Sketch: Working draft"></iframe></div></div>
+       <div class="standard-markdown"><p>Answer</p></div>
+     </div></div>`;
+  const off = claudeExport(t, panel);
+  assert.equal(off.messages[0].markdown, "Answer");
+  assert.deepEqual(off.warnings, []);
+  const on = claudeExport(t, panel, { includeThinking: true });
+  assert.equal(on.messages[0].markdown, "[Visual: Working draft (Sketch)]\n\nAnswer");
+
+  // A status badge after the tool row's label stays out of the title.
+  const badge = claudeExport(
+    t,
+    `<div data-testid="transcript-row" data-turn-key="r3"><div data-is-streaming="false">
+       <div class="standard-markdown"><p>Drawing.</p></div>
+       <div data-mcp-app-row><button data-testid="tool-cell-row"><div><img alt="" src="https://example.com/icon.png"></div><div>Used Excalidraw: Draw Diagram</div><span>Done</span></button></div>
+     </div></div>`,
+  );
+  assert.equal(badge.messages[0].markdown, "Drawing.\n\n[Visual: Draw Diagram (Excalidraw)]");
+});
+
+test("Review: an inline drawing keeps its link, emphasis and sentence intact", (t) => {
+  const inline = assistantMarkdown(
+    t,
+    `<p><a href="https://example.org/plot">View <svg width="200" height="100"><title>Load</title><text>50</text></svg> now</a> and <strong>see<svg width="200" height="100"><text>9</text></svg>it</strong>.</p>`,
+  );
+  assert.equal(inline.markdown, "[View \\[Visual: Load\\] now](https://example.org/plot) and **see [Visual: drawing] it**.");
+  assert.deepEqual(inline.warnings, [TWO_VISUALS]);
+});
+
+test("Review: a visual's title is one line of literal text", (t) => {
+  const titled = assistantMarkdown(t, `<iframe title="Cost **before** &lt;input&gt;&#10;# Draft"></iframe><h2>Actual heading</h2>`);
+  assert.equal(titled.markdown, "[Visual: Cost \\*\\*before\\*\\* \\<input> # Draft (embedded page)]\n\n#### Actual heading");
+});
+
+test("Review: only the feedback button right after a learning module is removed", (t) => {
+  const module = assistantMarkdown(
+    t,
+    `<div data-conversation-component="learning" data-conversation-learning-type="AREA"></div><div><button data-slot="popover-trigger">Give feedback</button></div>
+     <p>Source: <a data-slot="popover-trigger" href="https://example.org/paper">Study</a>.</p>`,
+  );
+  assert.equal(module.markdown, "[Visual: Area (interactive module)]\n\nSource: [Study](https://example.org/paper).");
+});
+
+test("Review: a learning module's formula is recovered, inline in a table, flattened with a notice", (t) => {
+  const direct = assistantMarkdown(
+    t,
+    `<div data-conversation-component="learning" data-conversation-learning-type="AREA"><span role="math"><math><semantics><mi>r</mi><annotation encoding="application/x-tex">r^2</annotation></semantics></math></span></div>`,
+  );
+  assert.equal(direct.markdown, "[Visual: Area (interactive module)]\n\n$$\nr^2\n$$");
+
+  const cell = assistantMarkdown(
+    t,
+    `<table><tr><th>Visual</th></tr><tr><td><div data-conversation-component="learning" data-conversation-learning-type="AREA"><span role="math" aria-label="x^2"></span><span data-learning-block-caption-line="">Area</span></div></td></tr></table>`,
+  );
+  assert.equal(cell.markdown, "| Visual |\n| --- |\n| [Visual: Area (interactive module)]<br>$x^2$<br>Area |");
+
+  const sourceless = assistantMarkdown(
+    t,
+    `<div data-conversation-component="learning" data-conversation-learning-type="AREA"><span role="math"><span class="katex">πr²</span></span></div>`,
+  );
+  assert.equal(sourceless.markdown, "[Visual: Area (interactive module)]\n\nπr²");
+  assert.ok(sourceless.warnings.some((warning) => /without an embedded TeX source/.test(warning)));
+});
+
+test("Review: MathJax SVG keeps its readable title; icon-only links keep their name", (t) => {
+  const mathjax = assistantMarkdown(
+    t,
+    `<p>Area: <span class="MathJax_SVG"><svg role="img"><title>x squared</title><use href="#x"/></svg></span>.</p>`,
+  );
+  assert.equal(mathjax.markdown, "Area: x squared.");
+  assert.deepEqual(mathjax.warnings, []);
+
+  const link = assistantMarkdown(
+    t,
+    `<p>File: <a href="https://example.org/report" aria-label="Download report"><svg width="16" height="16" role="img"><title>Download report</title><path d="M0 0h8"/></svg></a></p>`,
+  );
+  assert.equal(link.markdown, "File: [Download report](https://example.org/report)");
+
+  // A skipped icon does not move the line on: a following "#" is still escaped.
+  const lineStart = assistantMarkdown(t, `<p><svg width="16" height="16"><title>Check</title><path d="M0 0"/></svg># not a heading</p>`);
+  assert.equal(lineStart.markdown, "\\# not a heading");
+});
+
+test("Review: charts named by size, aria-labelledby or their section; canvas fallback kept", (t) => {
+  const polyline = assistantMarkdown(
+    t,
+    `<p>Trend:</p><svg role="img" aria-label="Six week trend" width="480" height="160"><polyline points="0,12 80,8 160,9"/></svg>`,
+  );
+  assert.equal(polyline.markdown, "Trend:\n\n[Visual: Six week trend]");
+
+  const labelled = assistantMarkdown(
+    t,
+    `<p id="chart-name">Weekly backlog</p><svg role="img" aria-labelledby="chart-name" width="400" height="200"><text>Mon</text></svg>`,
+  );
+  assert.equal(labelled.markdown, "Weekly backlog\n\n[Visual: Weekly backlog]");
+
+  const canvas = assistantMarkdown(
+    t,
+    `<canvas width="600" height="300" aria-label="Trend"><p><a href="https://example.org/table.csv">Download the data</a></p></canvas>`,
+  );
+  assert.equal(canvas.markdown, "[Visual: Trend]\n\n[Download the data](https://example.org/table.csv)");
+
+  const headerless = assistantMarkdown(
+    t,
+    `<div data-chart-content-reference="0"><section><div><div role="img" aria-label="Latency chart"><span>p95</span><svg><text>500</text></svg></div></div><p>Milliseconds.</p></section></div>`,
+  );
+  assert.equal(headerless.markdown, "[Visual: Latency (chart)]\n\nMilliseconds.");
+
+  const named = assistantMarkdown(
+    t,
+    `<div data-chart-content-reference="0"><section aria-labelledby="t1"><div><svg width="16" height="16"><path d="M0 0"/></svg><div id="t1">Quarterly revenue</div><p>USD millions</p></div></section></div>`,
+  );
+  assert.equal(named.markdown, "[Visual: Quarterly revenue (chart)]\n\nUSD millions");
+});
+
+test("Review: hidden, tiny and CSS-sized drawings and frames are not visuals", (t) => {
+  const hidden = assistantMarkdown(
+    t,
+    `<p>Answer</p><div hidden><iframe title="Preview"></iframe></div><iframe style="visibility:hidden" title="Loader"></iframe>
+     <canvas hidden aria-label="Working copy"></canvas><canvas width="128" height="128" style="width:16px;height:16px"></canvas>
+     <iframe width="0" height="0" title="Pixel"></iframe><iframe style="width:0px;height:0px" title="CssZero"></iframe>
+     <svg width="24" height="24"><circle r="10"/><text>YL</text></svg>`,
+  );
+  assert.equal(hidden.markdown, "Answer");
+  assert.deepEqual(hidden.warnings, []);
+});
+
+test("Review: a reply that is only a visual still exports, with its count", (t) => {
+  const canvasOnly = assistantMarkdown(t, `<canvas width="400" height="200" aria-label="Load"></canvas>`);
+  assert.equal(canvasOnly.markdown, "[Visual: Load]");
+  assert.deepEqual(canvasOnly.warnings, [ONE_VISUAL]);
+});
+
+test("Review: the collector refreshes a turn whose untitled frame mounts late", async (t) => {
+  const url = "https://chatgpt.com/c/late-frame";
+  const document = loadHtml(
+    t,
+    `<div data-message-author-role="user" data-message-id="m1"><div class="whitespace-pre-wrap">Plot it.</div></div>
+     <div data-message-author-role="assistant" data-message-id="m2"><div class="markdown prose"><p>Result</p><div id="slot"></div></div></div>`,
+    url,
+  );
+  const scroller = { scrollHeight: 1000, clientHeight: 400, scrollTop: 0 };
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+  let mounted = false;
+  const collected = await exporter.collectVirtualizedConversation({
+    document,
+    window: { innerHeight: 400, scrollTo(_left, top) { scroller.scrollTop = top; } },
+    delayMs: 0,
+    stableSteps: 2,
+    onProgress(info) {
+      if (info.phase === "start" && !mounted) {
+        mounted = true;
+        document.getElementById("slot").appendChild(document.createElement("iframe"));
+      }
+    },
+  });
+  assert.ok(mounted, "the frame must have mounted during the scan");
+  const conversation = extract(document, url, { snapshots: collected.snapshots });
+  assert.equal(conversation.messages[1].markdown, "Result\n\n[Visual: embedded content (embedded page)]");
+  assert.deepEqual(conversation.warnings, [ONE_VISUAL]);
 });
