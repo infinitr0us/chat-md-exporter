@@ -12,6 +12,11 @@ test("detectSite supports ChatGPT, legacy ChatGPT, Claude, Kimi, DeepSeek, Gemin
   assert.equal(exporter.detectSite("https://claude.ai/chat/abc").id, "claude");
   assert.equal(exporter.detectSite("https://www.kimi.com/chat/abc").id, "kimi");
   assert.equal(exporter.detectSite("https://kimi.com/chat/abc").id, "kimi");
+  // Kimi's global site (kimi.ai) and its older China domain.
+  assert.equal(exporter.detectSite("https://www.kimi.ai/chat/abc").id, "kimi");
+  assert.equal(exporter.detectSite("https://kimi.ai/chat/abc").id, "kimi");
+  assert.equal(exporter.detectSite("https://kimi.moonshot.cn/chat/abc").id, "kimi");
+  assert.equal(exporter.detectSite("https://notkimi.ai/chat/abc"), null);
   assert.equal(exporter.detectSite("https://chat.deepseek.com/a/chat/s/abc").id, "deepseek");
   assert.equal(exporter.detectSite("https://gemini.google.com/app/97ee0634676d517e").id, "gemini");
   assert.equal(exporter.detectSite("https://gemini.google.com/u/1/app/97ee0634676d517e").id, "gemini");

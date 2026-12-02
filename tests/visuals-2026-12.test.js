@@ -271,7 +271,8 @@ test("Review: a Claude app row keeps the reply's prose around it, and stays out 
   assert.equal(off.messages[0].markdown, "Answer");
   assert.deepEqual(off.warnings, []);
   const on = claudeExport(t, panel, { includeThinking: true });
-  assert.equal(on.messages[0].markdown, "[Visual: Working draft (Sketch)]\n\nAnswer");
+  // The panel's visual is part of the thinking quote (2026-12).
+  assert.equal(on.messages[0].markdown, "> **Thinking**\n>\n> [Visual: Working draft (Sketch)]\n\nAnswer");
 
   // A status badge after the tool row's label stays out of the title.
   const badge = claudeExport(

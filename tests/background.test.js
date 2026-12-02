@@ -189,6 +189,26 @@ test("export flow works on the Chrome 116-149 surface (no offscreen.hasDocument)
   assert.equal(response.outcome, "saved");
 });
 
+test("math sources are copied in the page's own world before the export, and a failure there does not fail it", async () => {
+  const mock = createChromeMock();
+  const calls = [];
+  const original = mock.chrome.scripting.executeScript;
+  mock.chrome.scripting.executeScript = async (details) => {
+    calls.push(details.world === "MAIN" ? `MAIN:${details.files.join(",")}` : details.files ? `files:${details.files.join(",")}` : "func");
+    if (details.world === "MAIN") throw new Error("Cannot access contents of the page");
+    return original(details);
+  };
+  const handler = loadBackground(mock);
+
+  const pending = startExport(handler, 9);
+  await flushMicrotasks();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  const response = await pending;
+
+  assert.equal(response.ok, true);
+  assert.deepEqual(calls, ["func", "files:src/content-script.js", "MAIN:src/page-math-sources.js", "func"]);
+});
+
 test("concurrent exports share a single offscreen document creation", async () => {
   const mock = createChromeMock();
   let releaseGate;

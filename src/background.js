@@ -17,6 +17,9 @@
 
 const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js"];
 const CONTENT_FILE = "src/content-script.js";
+// Runs in the page's own context (world "MAIN"): copies math sources that only the
+// page's components hold (Kimi) onto the formula elements. See the file header.
+const PAGE_MATH_FILE = "src/page-math-sources.js";
 const OFFSCREEN_DOCUMENT_URL = "offscreen.html";
 const SESSION_DOWNLOADS_KEY = "activeDownloads";
 const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
@@ -24,7 +27,7 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 9;
+const EXPECTED_CORE_VERSION = 10;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
@@ -106,6 +109,7 @@ async function handleStartExport({ tabId }) {
   let execution;
   try {
     await ensureScriptsInjected(tabId);
+    await copyPageMathSources(tabId);
 
     [execution] = await chrome.scripting.executeScript({
       target: { tabId },
@@ -156,6 +160,19 @@ async function ensureScriptsInjected(tabId) {
     target: { tabId },
     files: [CONTENT_FILE],
   });
+}
+
+async function copyPageMathSources(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      files: [PAGE_MATH_FILE],
+    });
+  } catch (_error) {
+    // Best effort: without it, formulas whose TeX only the page's components
+    // hold are exported as flattened text with a warning, as before.
+  }
 }
 
 async function downloadMarkdown({ markdown, filename, saveAs }) {

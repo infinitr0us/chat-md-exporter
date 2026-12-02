@@ -37,6 +37,7 @@ const RUNTIME_FILES = [
   "src/content-script.js",
   "src/exporter-core.js",
   "src/options-defaults.js",
+  "src/page-math-sources.js",
 ];
 
 function referencedFiles() {

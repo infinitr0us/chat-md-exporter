@@ -61,6 +61,7 @@ const referencedFiles = [
   "src/content-script.js",
   "src/exporter-core.js",
   "src/options-defaults.js",
+  "src/page-math-sources.js",
   // Referenced by the "scan" npm script and the README; a missing or unparseable
   // copy here usually means the file was left out of the release commit.
   "scripts/scan-leaks.js",

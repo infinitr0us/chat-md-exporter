@@ -9,6 +9,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function createExporter() {
   const ELEMENT_NODE = 1;
   const TEXT_NODE = 3;
+  const COMMENT_NODE = 8;
   const ROLE_LABELS = {
     assistant: "Assistant",
     ai: "Assistant",
@@ -46,6 +47,9 @@
     // not .segment-code, so match the header class itself.
     ".sticky-release",
     ".markdown-preview-content",
+    // DeepSeek's code block header (language label, Copy and Download buttons);
+    // the fence reads the language from it before it is dropped.
+    ".md-code-block-banner",
     // Gemini screen-reader-only labels ("You said" / "Gemini said").
     ".cdk-visually-hidden",
     // ChatGPT and Claude screen-reader-only turn labels ("You said:", "ChatGPT
@@ -68,6 +72,15 @@
     // ChatGPT's "Give feedback" button, in the element right after a learning
     // module (2026-12).
     "[data-conversation-component='learning'] + div > button[data-slot='popover-trigger']",
+    // ChatGPT's writing block (a reply shown as a document card, live 2026-12):
+    // its header repeats the document's title as a button above the content.
+    // Only the card's own header: a <header> inside the document body is content.
+    "[data-oai-writing-block-surface] > div > header",
+    // ChatGPT's suggested follow-up chips under a reply (live 2026-12), and the
+    // hidden copy of them it lays out for sizing: invisible and aria-hidden,
+    // so not content for anyone.
+    "button[class*='group/suggested-followup']",
+    "[aria-hidden='true'].invisible",
   ];
 
   // Thinking/tool-call/reasoning blocks. Stripped by default; preserved when the
@@ -132,6 +145,9 @@
     "summary", "table", "ul",
   ]);
 
+  // <div>s a site shows inline: Kimi's citation tag after the sentence it cites.
+  const INLINE_DIV_SELECTOR = ".pua-ref-renderer";
+
   const VISUAL_WRAP_CHAR_LIMIT = 4000;
   const MARKDOWN_MAX_HEADING_LEVEL = 6;
   const ROUND_HEADING_LEVEL = 2;
@@ -146,7 +162,7 @@
   const HARD_BREAK = "\u0002";
   // Edge of an inline visual label; see finalizeVisualEdges.
   const VISUAL_EDGE = "\u0003";
-  const CORE_VERSION = 9;
+  const CORE_VERSION = 10;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -166,7 +182,8 @@
     if (host === "claude.ai" || host.endsWith(".claude.ai")) {
       return { id: "claude", label: "Claude" };
     }
-    if (host === "kimi.com" || host.endsWith(".kimi.com")) {
+    // kimi.com (China), kimi.ai (global) and the older kimi.moonshot.cn serve the same app.
+    if (host === "kimi.com" || host.endsWith(".kimi.com") || host === "kimi.ai" || host.endsWith(".kimi.ai") || host === "kimi.moonshot.cn") {
       return { id: "kimi", label: "Kimi" };
     }
     if (host === "deepseek.com" || host.endsWith(".deepseek.com")) {
@@ -199,7 +216,7 @@
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
-        markdown: renderMessageMarkdown(message, warnings, { includeThinking, boldTurnLabels, renderStats }),
+        markdown: renderMessageMarkdown(message, warnings, { includeThinking, boldTurnLabels, renderStats, siteId: site.id }),
       }))
       .filter((message) => message.markdown.length > 0);
 
@@ -224,7 +241,9 @@
       );
     }
 
-    if (queryOne(doc, "[data-is-streaming='true'], [data-testid='stop-button']")) {
+    // ChatGPT's 2026-10 layout has no stop-button test id; a reply being written
+    // is a turn whose state is in_progress (the Stop label is localized).
+    if (queryOne(doc, "[data-is-streaming='true'], [data-testid='stop-button'], [data-talvt-turn-state='in_progress']")) {
       warnings.push("A response was still being generated when the export ran; the last message may be incomplete.");
     }
 
@@ -487,7 +506,22 @@
   }
 
   function refineClaudeMessage(node, role, renderOptions = {}) {
-    return role === "turn-pair" ? splitClaudeTurn(node, renderOptions) : refineChatGptMessage(node, role);
+    if (role === "turn-pair") {
+      return splitClaudeTurn(node, renderOptions);
+    }
+    // A flat-layout reply goes through the same segment picker as a turn pair:
+    // the generic content lookup would take the first Markdown block, which can
+    // be the one inside an expanded thinking/status panel.
+    if (normalizeRole(role) === "Assistant") {
+      const rootSelector = ".font-claude-response, [data-is-streaming]";
+      if (matchesSelector(node, rootSelector) || queryOne(node, rootSelector)) {
+        const nodes = findClaudeAssistantContentNodes(node, renderOptions);
+        if (nodes.length > 0) {
+          return [{ nodes, role }];
+        }
+      }
+    }
+    return refineChatGptMessage(node, role);
   }
 
   const CLAUDE_TURN_PAIR_SELECTORS = [
@@ -533,6 +567,8 @@
     // Artifact cards sit beside the Markdown segments; their content lives in a
     // side panel that is not in the conversation DOM, so keep a placeholder in
     // document order rather than dropping all trace of the deliverable.
+    // An expanded thinking/status panel holds Markdown blocks of its own (live
+    // 2026-12); they belong to the panel, which is exported only with thinking on.
     const proseSegments = dedupeContained(
       uniqueNodes(
         queryAll(
@@ -544,7 +580,10 @@
             `[data-is-streaming] ${CLAUDE_ARTIFACT_SELECTOR}`,
           ].join(", "),
         ),
-      ).filter(hasSubstantiveContent),
+      ).filter(
+        (segment) => hasSubstantiveContent(segment) &&
+          !closestWithin(segment.parentElement, THINKING_REMOVABLE_SELECTORS.join(", "), container),
+      ),
     );
     // Inline visuals (2026-12) sit between the Markdown segments. They join the
     // segment list only beside real segments: a reply without them falls back to
@@ -558,13 +597,19 @@
     const markdownSegments = dedupeContained(uniqueNodes([...proseSegments, ...appRows])).sort(compareNodePosition);
     const isSegmentContent = (node) => matchesSelector(node, CLAUDE_APP_ROW_SELECTOR) || hasSubstantiveContent(node);
 
+    // The response root(s): the flat layout hands over the root itself, and a
+    // transcript row can hold more than one.
+    const rootSelector = ".font-claude-response, [data-is-streaming]";
+    const responseRoots = matchesSelector(container, rootSelector) ? [container] : dedupeContained(queryAll(container, rootSelector));
+
     if (renderOptions.includeThinking) {
-      const responseNode = queryOne(container, ".font-claude-response, [data-is-streaming]");
-      if (markdownSegments.length === 0 && responseNode) {
-        return [responseNode];
+      if (markdownSegments.length === 0 && responseRoots.length > 0) {
+        return [responseRoots[0]];
       }
-      const thinkingRoot = responseNode || container;
-      const thinkingSegments = queryAll(thinkingRoot, THINKING_REMOVABLE_SELECTORS.join(", "));
+      // Every root's panels: the answer segments above leave out the Markdown
+      // inside them, so a panel missed here would be missing altogether.
+      const thinkingSegments = (responseRoots.length > 0 ? responseRoots : [container])
+        .flatMap((root) => queryAll(root, THINKING_REMOVABLE_SELECTORS.join(", ")));
       const allSegments = dedupeContained(
         uniqueNodes([...markdownSegments, ...thinkingSegments]).filter(isSegmentContent),
       );
@@ -577,8 +622,7 @@
       return markdownSegments;
     }
 
-    const responseNode = queryOne(container, ".font-claude-response, [data-is-streaming]");
-    return responseNode ? [responseNode] : [];
+    return responseRoots.length > 0 ? [responseRoots[0]] : [];
   }
 
   // Kimi (kimi.com): flat list of .chat-content-item-{user,assistant} items keyed by
@@ -597,18 +641,31 @@
       .filter((turn) => turn.signature);
   }
 
+  const KIMI_PANEL_SELECTOR = ".toolcall-container, .thinking-container";
+
   function refineKimiMessage(node, role, renderOptions = {}) {
     if (role === "user") {
-      return [{ node: queryOne(node, ".user-content") || node, role: "user" }];
+      const text = queryOne(node, ".user-content") || node;
+      // Uploaded files sit in an .attachment-list above the prompt text.
+      const attachments = text === node ? [] : queryAll(node, ".attachment-list").filter((list) => !contains(text, list));
+      return [attachments.length > 0 ? { nodes: [...attachments, text], role: "user" } : { node: text, role: "user" }];
     }
     const segments = [];
     if (renderOptions.includeThinking) {
       segments.push(...queryAll(node, ".thinking-container .toolcall-content .markdown"));
     }
-    // The direct-child combinator keeps the thinking block's own .markdown-container
-    // (nested deeper under .container-block) out of the answer segments.
-    segments.push(...queryAll(node, ".segment-content-box > .markdown-container > .markdown"));
-    const substantive = uniqueNodes(segments).filter(hasSubstantiveContent);
+    // The answer is every outermost .markdown outside the reasoning and tool
+    // panels: a direct child of .segment-content-box in the older layout, under
+    // .toolcall-rollup__tail-in since 2026-12. An expanded panel holds a
+    // .markdown of its own, which must not stand in for the answer.
+    segments.push(
+      ...queryAll(node, ".markdown").filter(
+        (markdown) =>
+          !closestWithin(markdown, KIMI_PANEL_SELECTOR, node) &&
+          !(markdown.parentElement && closestWithin(markdown.parentElement, ".markdown", node)),
+      ),
+    );
+    const substantive = uniqueNodes(segments).filter(hasSubstantiveContent).sort(compareNodePosition);
     if (substantive.length === 0) {
       return [{ node: queryOne(node, ".segment-content-box") || node, role: "assistant" }];
     }
@@ -680,7 +737,9 @@
     const messages = [];
     const userContent = queryOne(container, "user-query .query-text") || queryOne(container, "user-query");
     if (userContent) {
-      messages.push({ node: userContent, role: "user" });
+      // Uploaded files are previews above the prompt text, outside .query-text.
+      const files = queryAll(container, "user-query user-query-file-preview").filter((file) => !contains(userContent, file));
+      messages.push(files.length > 0 ? { nodes: [...files, userContent], role: "user" } : { node: userContent, role: "user" });
     }
     const segments = [];
     if (renderOptions.includeThinking) {
@@ -757,6 +816,7 @@
       warnings,
       includeThinking: !!renderOptions.includeThinking,
       renderStats: renderOptions.renderStats || { thinkingBlocks: 0, visuals: 0 },
+      siteId: renderOptions.siteId || "",
       codeBlocks: [],
       // User turns are plain text the site shows with white-space: pre-wrap; their
       // newlines and indentation are content, and the text is Markdown source as
@@ -781,18 +841,86 @@
         if (isRemovableWithin(contentNode, node, state)) {
           return "";
         }
-        const markdown = cleanMessageMarkdown(nodeToMarkdown(contentNode, state));
-        if (markdown && state.includeThinking && closestWithin(contentNode, THINKING_REMOVABLE_SELECTORS.join(", "), null)) {
+        // A segment taken from inside a thinking container (Kimi's and DeepSeek's
+        // reasoning text) is quoted as a whole; a thinking element met while
+        // rendering is quoted by nodeToMarkdown.
+        const thinkingSegment = state.includeThinking && !state.inThinking &&
+          !isThinkingNode(contentNode) && Boolean(closestWithin(contentNode, THINKING_REMOVABLE_SELECTORS.join(", "), null));
+        const markdown = cleanMessageMarkdown(nodeToMarkdown(contentNode, thinkingSegment ? { ...state, inThinking: true } : state));
+        if (markdown && thinkingSegment) {
           state.renderStats.thinkingBlocks += 1;
+          return quoteThinking(markdown).trim();
         }
         return markdown;
       })
       .filter(Boolean)
       .join("\n\n");
     // Code is still opaque here, so heading detection only ever sees prose.
-    const nested = normalizeMessageHeadings(closeUnterminatedFence(body), renderOptions.boldTurnLabels);
+    const nested = normalizeMessageHeadings(closeUnterminatedFence(finalizeThinkingQuotes(body)), renderOptions.boldTurnLabels);
     // Trim blank lines only: leading spaces of verbatim user text are content.
-    return expandCodePlaceholders(finalizeVisualEdges(finalizeHardBreaks(nested)), state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+    const assembled = finalizeVisualEdges(finalizeHardBreaks(nested)).replace(/\u0005/g, "    ");
+    return expandCodePlaceholders(assembled, state.codeBlocks).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+  }
+
+  // With Include thinking on, reasoning is set apart from the answer as a quote
+  // headed "Thinking" (user's choice, 2026-12). The label is a sentinel until
+  // the message is assembled, so thinking quotes in a row merge into one and
+  // page text that reads "**Thinking**" is never taken for a label.
+  const THINKING_LABEL = "\u0004THINKING\u0004";
+
+  function quoteThinking(markdown) {
+    const body = cleanMessageMarkdown(markdown);
+    if (!body.trim()) {
+      return "";
+    }
+    const lines = [THINKING_LABEL, "", ...body.split("\n")];
+    return `\n\n${lines.map((line) => (line ? `> ${line}` : ">")).join("\n")}\n\n`;
+  }
+
+  function finalizeThinkingQuotes(markdown) {
+    const label = `> ${THINKING_LABEL}`;
+    const lines = String(markdown || "").split("\n");
+    const out = [];
+    // What the last non-blank line belonged to: "thinking", "quote" or "text".
+    let block = "text";
+    let previousBlank = true;
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line === label) {
+        if (block === "thinking") {
+          // Only blank lines since the last thinking quote: continue it.
+          while (out.length > 0 && out[out.length - 1].trim() === "") {
+            out.pop();
+          }
+          out.push(">");
+          if (lines[index + 1] === ">") {
+            index += 1;
+          }
+        } else {
+          out.push("> **Thinking**");
+        }
+        block = "thinking";
+        previousBlank = false;
+        continue;
+      }
+      if (line.trim() === "") {
+        out.push(line);
+        previousBlank = true;
+        continue;
+      }
+      if (/^>/.test(line)) {
+        if (previousBlank) {
+          block = "quote";
+        }
+      } else {
+        block = "text";
+      }
+      previousBlank = false;
+      out.push(line);
+    }
+    // A thinking quote nested in a list item or a quote keeps its prefix and
+    // gets its label where it stands; it is not merged.
+    return out.join("\n").split(THINKING_LABEL).join("**Thinking**");
   }
 
   // Verbatim user text can open a fence it never closes (a truncated paste);
@@ -884,7 +1012,11 @@
       if (state.preserveWhitespace) {
         return String(node.nodeValue || "").replace(NBSP_RE, " ").replace(/\r\n?/g, "\n");
       }
-      return escapeMarkdownText(normalizeText(node.nodeValue), () => isAtLineStart(node));
+      // Gemini wraps cited text in private-use marker pairs (U+E00x...U+E80x,
+      // live 2026-12): junk without its font. Only those ranges, only on Gemini:
+      // elsewhere a private-use character can be meant (a terminal-font glyph).
+      const text = state.siteId === "gemini" ? normalizeText(node.nodeValue).replace(GEMINI_MARKER_RE, "") : normalizeText(node.nodeValue);
+      return escapeMarkdownText(text, () => isAtLineStart(node));
     }
     if (node.nodeType !== ELEMENT_NODE) {
       return renderChildren(node, state);
@@ -895,8 +1027,9 @@
     if (isCodeLanguageLabel(node) || isRedundantLanguageLabel(node)) {
       return "";
     }
-    if (state.includeThinking && isThinkingNode(node) && hasSubstantiveContent(node)) {
+    if (state.includeThinking && !state.inThinking && (isThinkingNode(node) || isChatGptActivityStep(node)) && hasSubstantiveContent(node)) {
       state.renderStats.thinkingBlocks += 1;
+      return quoteThinking(nodeToMarkdown(node, { ...state, inThinking: true }));
     }
     if (!state.preserveWhitespace && isWhitespacePreserving(node)) {
       return nodeToMarkdown(node, { ...state, preserveWhitespace: true });
@@ -916,14 +1049,34 @@
 
     const tag = node.localName || node.tagName.toLowerCase();
     const className = String(node.className || "");
-    // Gemini renders each line of a user prompt as its own p.query-text-line,
-    // padded with one template space on each side; blank lines are <br>-only.
+    // Gemini renders each line of a user prompt as its own p.query-text-line;
+    // blank lines are <br>-only. The 2026-07 layout padded each line with one
+    // template space (a text node right in the <p>); the 2026-12 layout wraps
+    // the text in a <span> with no padding, so its leading spaces are the
+    // user's own indentation and must stay.
     if (tag === "p" && /(^|\s)query-text-line(\s|$)/.test(className)) {
-      const line = renderChildren(node, { ...state, preserveWhitespace: true })
-        .replace(/\n/g, "")
-        .replace(/^ /, "")
-        .replace(/\s+$/, "");
-      return `${line}\n`;
+      let line = renderChildren(node, { ...state, preserveWhitespace: true }).replace(/\n/g, "");
+      const first = Array.from(node.childNodes || []).find((child) => child.nodeType !== COMMENT_NODE);
+      // A whitespace-only first node is dropped by the renderer already; taking
+      // a space off the user's text after it would eat real indentation.
+      if (first && first.nodeType === TEXT_NODE && /^ /.test(first.nodeValue || "") && /\S/.test(first.nodeValue || "")) {
+        line = line.replace(/^ /, "");
+      }
+      return `${line.replace(/\s+$/, "")}\n`;
+    }
+    // A prompt line typed as "1. text" becomes a one-item list in Gemini's
+    // editor (live 2026-12); it is still one line of the prompt, not a block.
+    if ((tag === "ol" || tag === "ul") && /(^|\s)query-(?:numbered|bulleted)-list(\s|$)/.test(className)) {
+      let number = Number.parseInt(attr(node, "start"), 10);
+      if (!Number.isFinite(number)) number = 1;
+      return directChildren(node)
+        .filter((item) => item.localName === "li")
+        .map((item) => {
+          const text = renderChildren(item, { ...state, preserveWhitespace: true }).replace(/\n/g, "").replace(/\s+$/, "");
+          const marker = tag === "ol" ? `${number++}.` : "-";
+          return `${marker} ${text}\n`;
+        })
+        .join("");
     }
     // Kimi renders prose paragraphs as <div class="paragraph"> instead of <p>;
     // treat them as blocks so consecutive paragraphs don't merge into one line.
@@ -944,6 +1097,41 @@
     }
     if (matchesSelector(node, CHATGPT_CITATION_SELECTOR)) {
       return renderCitationChip(node);
+    }
+    if (matchesSelector(node, ".chat-content-item-user .attachment-list")) {
+      return renderKimiAttachments(node);
+    }
+    // Kimi's citation wrapper is a <div> shown inline after the sentence it cites.
+    if (matchesSelector(node, ".pua-ref-renderer")) {
+      const cite = cleanInline(renderChildren(node, state));
+      return cite ? ` ${cite}` : "";
+    }
+    // Kimi (live 2026-12) splits a table into a sticky header table and a body
+    // table; rendered separately they would make two broken Markdown tables.
+    if (matchesSelector(node, ".markdown-table")) {
+      const header = queryOne(node, "table.header-table");
+      const body = queryOne(node, "table.body-table");
+      if (header && body) {
+        const merged = body.cloneNode(true);
+        const headRows = queryAll(header, "tr");
+        // A body that repeats the header in its own <thead> needs no second copy.
+        if (headRows.length > 0 && !queryOne(merged, "thead") && node.ownerDocument) {
+          const head = node.ownerDocument.createElement("thead");
+          for (const row of headRows) {
+            head.appendChild(row.cloneNode(true));
+          }
+          merged.insertBefore(head, merged.firstChild);
+        }
+        return renderTable(merged, state);
+      }
+    }
+    // DeepSeek's citation chip (inside its source link) holds an invisible "-"
+    // spacer and the source number; the link's aria-label is the number alone.
+    // Bracketed, so adjacent chips read [1][26] rather than 126.
+    if (matchesSelector(node, ".ds-markdown-cite")) {
+      const link = typeof node.closest === "function" ? node.closest("a") : null;
+      const number = cleanInline(attr(link, "aria-label")) || cleanInline(node.textContent || "").replace(/^-\s*/, "");
+      return number ? `[${number}]` : "";
     }
     if (matchesSelector(node, CLAUDE_STATUS_DETAIL_SELECTOR)) {
       const detail = cleanInline(renderChildren(node, state));
@@ -972,6 +1160,8 @@
         // .code-block-decoration header (language label + copy/download buttons)
         // and a plain <code> body — render it as a fenced block, not inline code.
         return renderCodeBlock(node, state);
+      case "user-query-file-preview":
+        return renderGeminiFilePreview(node);
       case "generated-file":
         // Gemini attachment card for a file it generated. Not interactive chrome:
         // the filename is substantive, so keep a stable placeholder and drop only
@@ -1048,7 +1238,7 @@
       if (!markdown) {
         continue;
       }
-      const isBlock = child.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(child.localName);
+      const isBlock = isBlockElement(child);
       if ((isBlock || previousWasBlock) && output && !output.endsWith("\n")) {
         // A nested list directly after an item's inline text stays tight.
         const isNestedList = node.localName === "li" && (child.localName === "ul" || child.localName === "ol");
@@ -1383,18 +1573,22 @@
 
   // Whitespace-only text between blocks (or at the edges of a block) is
   // insignificant in HTML layout; between inline siblings it is a real space.
+  function isBlockElement(node) {
+    return Boolean(node && node.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(node.localName) && !matchesSelector(node, INLINE_DIV_SELECTOR));
+  }
+
   function isInterBlockWhitespace(textNode) {
     if (/\S/.test(textNode.nodeValue || "")) {
       return false;
     }
-    const isBlockSibling = (sibling) => sibling && sibling.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(sibling.localName);
+    const isBlockSibling = (sibling) => isBlockElement(sibling);
     const previous = adjacentContentSibling(textNode, "previousSibling");
     const next = adjacentContentSibling(textNode, "nextSibling");
     if (isBlockSibling(previous) || isBlockSibling(next)) {
       return true;
     }
     const parent = textNode.parentNode;
-    const parentIsBlock = parent && parent.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(parent.localName);
+    const parentIsBlock = isBlockElement(parent);
     return Boolean(parentIsBlock && (!previous || !next));
   }
 
@@ -1414,7 +1608,7 @@
       let sibling = current.previousSibling;
       while (sibling) {
         if (sibling.nodeType === ELEMENT_NODE) {
-          if (sibling.localName === "br" || BLOCK_TAGS.has(sibling.localName)) {
+          if (sibling.localName === "br" || isBlockElement(sibling)) {
             return true;
           }
           // A drawing that renders nothing (an icon, whose <title> is text) does
@@ -1437,7 +1631,7 @@
       if (/^(?:h[1-6]|td|th)$/.test(parent.localName)) {
         return false;
       }
-      if (BLOCK_TAGS.has(parent.localName)) {
+      if (isBlockElement(parent)) {
         return true;
       }
       current = parent;
@@ -1512,7 +1706,15 @@
     }
 
     // KaTeX pads its HTML with zero-width struts; drop invisible format characters.
-    const fallbackText = cleanInline(String(node.textContent || "").replace(/\p{Cf}/gu, ""));
+    // KaTeX draws \not as a private-use slash glyph laid over the next symbol;
+    // without its font that reads as junk followed by "=" (live 2026-12, Kimi).
+    const fallbackText = cleanInline(
+      String(node.textContent || "")
+        .replace(/\p{Cf}/gu, "")
+        .replace(/\uE020=/g, "\u2260")
+        .replace(/\uE020(\S)/gu, "$1\u0338")
+        .replace(PRIVATE_USE_RE, ""),
+    );
     if (fallbackText) {
       state.warnings.push(`${SOURCE_LESS_MATH_WARNING}: "${truncate(fallbackText, 80)}"`);
     }
@@ -1566,18 +1768,39 @@
     if (displayAttr === "true" || type.includes("mode=display")) {
       return true;
     }
-    if (/\b(katex-display|math-display|display-math)\b/.test(className)) {
+    // math-block: Gemini's element for a display equation (math-inline for inline).
+    if (/\b(katex-display|math-display|display-math|math-block)\b/.test(className)) {
       return true;
     }
-    const closest = typeof node.closest === "function" ? node.closest(".katex-display, .math-display, .display-math") : null;
+    const closest = typeof node.closest === "function" ? node.closest(".katex-display, .math-display, .display-math, .math-block") : null;
     return Boolean(closest);
   }
 
   function formatMath(tex, display) {
     if (display) {
-      return `\n$$\n${tex}\n$$\n\n`;
+      return `\n$$\n${protectDisplayTex(tex)}\n$$\n\n`;
     }
     return `$${tex}$`;
+  }
+
+  // A line of display TeX that would open a Markdown block in a reader that does
+  // not take $$ blocks first (Pandoc's GFM reader, for one): a setext underline
+  // ("="), a list item ("- x", "1. x"), a quote ("> 0"), an ATX heading or a
+  // thematic break.
+  const MARKDOWN_BLOCK_START_RE = /^ {0,3}(?:=+[ \t]*$|-+[ \t]*$|[-+*](?:[ \t]|$)|>|#{1,6}(?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)/;
+  // Such a line gets four more spaces of indentation: a line indented that far
+  // continues the paragraph and opens no block, and TeX ignores the spaces. No
+  // character of the source changes, so comments, \verb and \text{} content
+  // are safe, and the first line is covered too. The spaces stand in as a
+  // sentinel until the message is assembled: paragraph cleanup strips leading
+  // spaces, and a display can sit inside a paragraph.
+  const TEX_INDENT = "\u0005";
+
+  function protectDisplayTex(tex) {
+    return String(tex)
+      .split(/\r\n?|\n/)
+      .map((line) => (MARKDOWN_BLOCK_START_RE.test(line) ? `${TEX_INDENT}${line}` : line))
+      .join("\n");
   }
 
   function renderHeading(node, state, level) {
@@ -1861,12 +2084,13 @@
   function findHeaderCodeLanguageLabel(blockNode) {
     // Prefer an explicit code-block parent's sticky header; fall back to any sticky
     // descendant only when its text is short enough to plausibly be a language label.
-    // Gemini instead labels blocks via a .code-block-decoration header, and ChatGPT
-    // via a [data-markdown-copy='exclude'] header; both also contain controls whose
-    // localized text is not part of the language label.
+    // Gemini instead labels blocks via a .code-block-decoration header, ChatGPT
+    // via a [data-markdown-copy='exclude'] header and DeepSeek via a
+    // .md-code-block-banner; all also contain controls whose localized text is
+    // not part of the language label.
     const containers = collectCodeBlockAncestors(blockNode);
     for (const container of containers) {
-      const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration'], [data-markdown-copy='exclude']");
+      const header = queryOne(container, "[class*='sticky'], [class*='code-block-decoration'], [data-markdown-copy='exclude'], .md-code-block-banner");
       if (!header) continue;
       const label = header.cloneNode(true);
       for (const control of queryAll(label, "button, [role='button'], a, [role='link'], input, select, textarea, summary, [role='menuitem'], [role='checkbox'], [role='switch']")) {
@@ -2031,8 +2255,16 @@
     if (!href || /^javascript:/i.test(href)) {
       return rendered;
     }
+    // A URL the user typed into a prompt, which the site linkified: their text
+    // was the bare URL, so keep it rather than add link syntax around it.
+    const bare = (value) => String(value || "").replace(/\/+$/, "");
+    if (state && state.preserveWhitespace && rendered && bare(rendered) === bare(href)) {
+      return rendered;
+    }
     // An icon-only link keeps its accessible name (the icon itself renders nothing).
-    const accessible = rendered ? "" : cleanInline(attr(node, "aria-label") || attr(node, "title"));
+    // Kimi's citation tag is an empty link whose label (the site's name) is drawn
+    // from data-site-name (live 2026-12).
+    const accessible = rendered ? "" : cleanInline(attr(node, "aria-label") || attr(node, "title") || attr(node, "data-site-name"));
     // An image inside a link is already valid Markdown; escaping its brackets
     // would break it.
     const label = !rendered
@@ -2094,6 +2326,80 @@
   function renderFigure(node, state) {
     const inner = renderChildren(node, state).trim();
     return inner ? `${inner}\n\n` : "";
+  }
+
+  // Files uploaded with a Kimi prompt (live 2026-12). An image's src is a signed,
+  // expiring link to the user's file, so it is not exported; the placeholder
+  // keeps the file name the link carries. Other files keep their visible name.
+  function renderKimiAttachments(node) {
+    const imageLine = (image) => {
+      let name = cleanInline(attr(image, "alt"));
+      try {
+        name = name || cleanInline(new URL(attr(image, "src"), "https://www.kimi.com/").searchParams.get("filename") || "");
+      } catch (_error) {
+        // not a URL: keep the bare placeholder
+      }
+      return name ? `[image: ${escapeLinkLabel(name)}]` : "[image]";
+    };
+    const lines = [];
+    // Each card in page order: image thumbnails, and file cards that show the
+    // name and the type separately ("notes" + "TXT"; the icon is not an image).
+    for (const item of queryAll(node, ".image-thumbnail, .file-card-container")) {
+      if (matchesSelector(item, ".file-card-container")) {
+        const nameNode = queryOne(item, ".file-card-info-name");
+        const typeNode = queryOne(item, ".file-ext");
+        const name = fileNameWithType(nameNode ? nameNode.textContent : "", typeNode ? typeNode.textContent : "");
+        lines.push(`[Attachment: ${escapeLinkLabel(name || "file")}]`);
+      } else {
+        const image = queryOne(item, "img");
+        if (image) lines.push(imageLine(image));
+      }
+    }
+    if (lines.length === 0) {
+      lines.push(...queryAll(node, "img").map(imageLine));
+    }
+    if (lines.length === 0) {
+      const name = cleanInline(node.textContent || "");
+      lines.push(`[Attachment: ${escapeLinkLabel(name || "file")}]`);
+    }
+    return `${lines.join("\n\n")}\n\n`;
+  }
+
+  // A visible file name and its separately shown type ("notes" + "PDF"), unless
+  // the name already ends in that same extension ("results.v2" + "PDF" is
+  // results.v2.pdf; "notes.pdf" + "PDF" stays notes.pdf).
+  function fileNameWithType(name, type) {
+    const base = cleanInline(name || "");
+    const ext = cleanInline(type || "").toLowerCase();
+    if (base && /^[a-z0-9]{1,8}$/.test(ext) && !base.toLowerCase().endsWith(`.${ext}`)) {
+      return `${base}.${ext}`;
+    }
+    return base;
+  }
+
+  // A file uploaded with a Gemini prompt (live 2026-12). An image preview's alt
+  // text is a generic localized label and its src a session blob, so it becomes
+  // a bare image placeholder; another file keeps its name when the card shows it.
+  function renderGeminiFilePreview(node) {
+    if (queryOne(node, "img[data-test-id='uploaded-img'], img.preview-image")) {
+      return "[image]\n\n";
+    }
+    // The card's button is labelled with the full file name (live 2026-12); its
+    // visible text shows the name and the type apart.
+    const labelled = queryOne(node, "[aria-label]");
+    const fullName = cleanInline(attr(labelled, "aria-label"));
+    const nameNode = queryOne(node, "[data-test-id='file-name']") || queryOne(node, "[class*='file-name']");
+    const textOf = (selector) => {
+      const element = queryOne(node, selector);
+      return element ? element.textContent : "";
+    };
+    const name = firstNonEmpty(
+      /\.[A-Za-z0-9]{1,8}$/.test(fullName) ? fullName : "",
+      attr(nameNode, "title"),
+      fileNameWithType(textOf("[data-test-id='filename-label']"), textOf("[data-test-id='extension-label']")),
+      fileNameWithType(nameNode ? nameNode.textContent : "", textOf("[class*='file-type']")),
+    );
+    return `[Attachment: ${escapeLinkLabel(name || "file")}]\n\n`;
   }
 
   function renderGeneratedFile(node) {
@@ -2479,11 +2785,23 @@
       .map((el) => [
         attr(el, "data-latex"), attr(el, "data-tex"), attr(el, "data-math"), attr(el, "data-math-source"),
         attr(el, "data-display"), attr(el, "data-math-display"),
+        // Display can also come from a class (Gemini's math-inline/math-block).
+        isDisplayMath(el) ? "display" : "",
       ].join("\u0000"))
       .join("\u0001");
-    // Link destinations are exported but not part of the text (a citation chip
-    // can get its final URL after it first renders).
-    const links = withRoot("a[href]").map((link) => attr(link, "href")).join("\u0001");
+    // Link destinations and the labels an empty link falls back to are exported
+    // but not part of the text (a citation chip can get its final URL or its
+    // site name after it first renders).
+    const links = withRoot("a[href]")
+      .map((link) => [attr(link, "href"), attr(link, "aria-label"), attr(link, "title"), attr(link, "data-site-name")].join("\u0000"))
+      .join("\u0001");
+    // Display wrappers around formulas whose source is an annotation (Claude,
+    // DeepSeek, ChatGPT): a wrapper added later turns $…$ into a $$ block.
+    const displayWrappers = withRoot(".katex-display, .math-display, .display-math, .math-block").length;
+    // Upload cards whose exported name comes from an attribute (Gemini).
+    const files = withRoot("[data-test-id='file-name'], [data-test-id='uploaded-file'] [aria-label]")
+      .map((element) => [attr(element, "title"), attr(element, "aria-label")].join("\u0000"))
+      .join("\u0001");
     // A visual (a frame, a canvas, a drawing, a site's visual block) can mount,
     // become visible or get its label after the reply's text has settled. One
     // record per element, so an untitled frame still counts.
@@ -2497,7 +2815,7 @@
         isExportedVisual(element) ? "visual" : "",
       ].join("\u0000"))
       .join("\u0001");
-    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}:${visuals.length}:${hashString(visuals)}`;
+    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${displayWrappers}:${links.length}:${hashString(links)}:${files.length}:${hashString(files)}:${visuals.length}:${hashString(visuals)}`;
   }
 
   async function collectVirtualizedConversation(options = {}) {
@@ -2567,6 +2885,9 @@
     };
     let revision = 0;
     let turnCount = 0;
+    // The first mounted turn: history loading at the top changes it (or the
+    // count); a reply still streaming at the bottom changes neither.
+    let firstTurnSignature = "";
 
     const addToSignature = (entry) => {
       const list = bySignature.get(entry.signature) || [];
@@ -2656,10 +2977,12 @@
     };
 
     const capture = (direction = "down") => {
+      requestPageSourceRefresh(doc);
       const turns = listConversationTurns(doc).filter(
         (turn) => turn.signature && turn.node && typeof turn.node.cloneNode === "function",
       );
       turnCount = turns.length;
+      firstTurnSignature = turns.length > 0 ? turns[0].signature : "";
       const claimed = new Set();
       const passEntries = [];
       turns.forEach((turn, index) => {
@@ -2724,7 +3047,10 @@
       if (topSettleMs > 0) {
         const pollMs = Math.max(50, Math.min(delayMs || 250, 250));
         let settledFor = 0;
-        let lastSignature = `${turnCount}:${scroller.scrollHeight}`;
+        // Not the page height: a reply streaming at the bottom grows it for as
+        // long as it runs, which would hold this wait open and then report the
+        // history as still loading.
+        let lastSignature = `${turnCount}:${firstTurnSignature}`;
         for (let waited = 0; waited < maxTopMs && settledFor < topSettleMs; waited += pollMs) {
           if (position() > 2) {
             moveTo(0);
@@ -2733,7 +3059,7 @@
           // Anything new up here is older history: without a mounted neighbour
           // to anchor it, it belongs before everything captured so far.
           capture("up");
-          const current = `${turnCount}:${scroller.scrollHeight}`;
+          const current = `${turnCount}:${firstTurnSignature}`;
           const loading = hasHistoryLoader(doc, scroller);
           if (current !== lastSignature || loading || position() > 2) {
             settledFor = 0;
@@ -2764,55 +3090,117 @@
       let lastSize = entries.size;
       let lastRevision = revision;
       let reachedBottom = false;
+      // The page height when the bottom was last reached: a page that then grows
+      // by more than a screen has new turns below that bottom.
+      let bottomHeight = 0;
+      let jumpToBottom = false;
+      // Only Kimi is known to put a scroll at the bottom back (see below); a
+      // virtualizer showing its first window could otherwise pass for a fully
+      // mounted list.
+      let bounceSite = false;
+      try {
+        const site = detectSite(String((doc.location && doc.location.href) || ""));
+        bounceSite = Boolean(site && site.id === "kimi");
+      } catch (_error) {
+        bounceSite = false;
+      }
 
-      while (passes < budgetFor() && stable < stableSteps) {
-        passes += 1;
-        if (directionChanged()) {
-          // Start over from the top. Anything new there is older history, and
-          // a bottom reached by the old reading proves nothing.
-          moveTo(0);
+      for (let resumes = 0; ; resumes += 1) {
+        while (passes < budgetFor() && stable < stableSteps) {
+          passes += 1;
+          if (directionChanged()) {
+            // Start over from the top. Anything new there is older history, and
+            // a bottom reached by the old reading proves nothing.
+            moveTo(0);
+            await waitForQuietDom(doc, win, delayMs);
+            capture("up");
+            report(passes, "scroll");
+            stable = 0;
+            reachedBottom = false;
+            bottomHeight = 0;
+            jumpToBottom = false;
+            lastHeight = Number(scroller.scrollHeight || 0);
+            lastSize = entries.size;
+            lastRevision = revision;
+            continue;
+          }
+          const currentTop = position();
+          const totalHeight = Number(scroller.scrollHeight || 0);
+          moveTo(jumpToBottom ? totalHeight : Math.min(currentTop + step(), totalHeight));
+          const landedAtBottom = isAtBottom();
+          const landedAt = position();
+          const landedHeight = Number(scroller.scrollHeight || 0);
+          // Most passes over a fully rendered page change nothing; wait only until
+          // the DOM goes quiet (a virtualized list mounting rows keeps it busy).
           await waitForQuietDom(doc, win, delayMs);
-          capture("up");
+          capture();
           report(passes, "scroll");
-          stable = 0;
-          reachedBottom = false;
+
+          const heightChanged = Number(scroller.scrollHeight || 0) !== lastHeight;
+          const grew = entries.size > lastSize;
+          const contentChanged = revision > lastRevision;
+          // Kimi (2026-11) keeps a saved reading position and puts a programmatic
+          // scroll back to it once the list reaches the bottom, before the DOM goes
+          // quiet. On a fully mounted list (every turn captured so far is listed in
+          // this pass) that landing is the bottom; the next pass jumps straight back
+          // there instead of walking down from the saved position again. A
+          // virtualized list (which also recycles nodes) must stay at the bottom
+          // long enough to mount its last rows, so it gets no such exception.
+          const bouncedBack = landedAtBottom && !heightChanged && !isAtBottom() && position() < landedAt - 2;
+          const fullyMounted = bounceSite && entries.size === turnCount;
+          const atBottom = isAtBottom() || (bouncedBack && fullyMounted);
+          jumpToBottom = bouncedBack && fullyMounted;
+          const heightNow = Number(scroller.scrollHeight || 0);
+          if (atBottom) {
+            reachedBottom = true;
+            bottomHeight = heightNow;
+          } else if (reachedBottom && landedAtBottom) {
+            // Still following the bottom while it grows (a reply being written).
+            bottomHeight = Math.max(bottomHeight, landedHeight);
+          }
+          // Grown well below the bottom seen last (a virtualizer enlarging its
+          // spacer before it mounts the new rows): that bottom was not the end.
+          if (reachedBottom && heightNow > bottomHeight + viewport()) {
+            reachedBottom = false;
+          }
+
+          if (!heightChanged && !grew && !contentChanged && atBottom) {
+            stable += 1;
+          } else {
+            stable = 0;
+          }
+
           lastHeight = Number(scroller.scrollHeight || 0);
           lastSize = entries.size;
           lastRevision = revision;
-          continue;
         }
-        const currentTop = position();
-        const totalHeight = Number(scroller.scrollHeight || 0);
-        moveTo(Math.min(currentTop + step(), totalHeight));
-        // Most passes over a fully rendered page change nothing; wait only until
-        // the DOM goes quiet (a virtualized list mounting rows keeps it busy).
+
+        // The final jump does not count as reaching the bottom: on a virtualized
+        // list it skips every turn between the last pass and the end.
+        moveTo(Number(scroller.scrollHeight || 0));
+        await delay(delayMs);
+        capture();
+        report(passes, "finalize");
+
+        // More than a screen appeared below the bottom during that last wait (a
+        // virtual list loading rows late): the jump skipped them, so scan on from
+        // where the scan left off while the budget lasts, else report truncation.
+        if (!reachedBottom || Number(scroller.scrollHeight || 0) <= bottomHeight + viewport()) {
+          break;
+        }
+        reachedBottom = false;
+        if (resumes >= 3 || passes >= budgetFor()) {
+          break;
+        }
+        stable = 0;
+        jumpToBottom = false;
+        moveTo(Math.max(0, bottomHeight - viewport()));
         await waitForQuietDom(doc, win, delayMs);
         capture();
-        report(passes, "scroll");
-
-        const heightChanged = Number(scroller.scrollHeight || 0) !== lastHeight;
-        const grew = entries.size > lastSize;
-        const contentChanged = revision > lastRevision;
-        const atBottom = isAtBottom();
-        reachedBottom = reachedBottom || atBottom;
-
-        if (!heightChanged && !grew && !contentChanged && atBottom) {
-          stable += 1;
-        } else {
-          stable = 0;
-        }
-
         lastHeight = Number(scroller.scrollHeight || 0);
         lastSize = entries.size;
         lastRevision = revision;
       }
-
-      // The final jump does not count as reaching the bottom: on a virtualized
-      // list it skips every turn between the last pass and the end.
-      moveTo(Number(scroller.scrollHeight || 0));
-      await delay(delayMs);
-      capture();
-      report(passes, "finalize");
 
       const snapshots = orderByPrecedence(order, successors)
         .filter((entry) => entry.clone)
@@ -3016,6 +3404,23 @@
 
   // An element scroller takes the target as given: above the bottom of a
   // reversed scroller it is negative, and the browser clamps it to the range.
+  // Asks scripts the extension put in the page's own world (src/page-math-sources.js)
+  // to refresh what they copied into the DOM, right before turns are cloned. A plain
+  // DOM event: dispatch is synchronous, crosses from the isolated world to the
+  // page's, and does nothing when no such script listens.
+  const PAGE_SOURCE_REFRESH_EVENT = "chat-markdown-exporter:refresh-sources";
+
+  function requestPageSourceRefresh(doc) {
+    try {
+      const view = doc && doc.defaultView;
+      if (view && typeof view.CustomEvent === "function" && typeof doc.dispatchEvent === "function") {
+        doc.dispatchEvent(new view.CustomEvent(PAGE_SOURCE_REFRESH_EVENT));
+      }
+    } catch (_error) {
+      // best effort: the page keeps whatever sources it already has
+    }
+  }
+
   function scrollTo(win, scroller, top) {
     const target = Number(top) || 0;
     const ownerDocument = scroller && scroller.ownerDocument;
@@ -3261,6 +3666,11 @@
   }
 
   const NBSP_RE = new RegExp(String.fromCharCode(0xa0), "g");
+  // Private-use code points, except U+F8FF (the Apple logo, which people type).
+  const PRIVATE_USE_RE = /(?!\uF8FF)\p{Co}/gu;
+  // Gemini's citation markers: below the Powerline glyphs (U+E0A0...) that
+  // terminal-font explanations use.
+  const GEMINI_MARKER_RE = /[\uE000-\uE07F\uE800-\uE87F]/g;
   const CTRL_RE = new RegExp("[" + String.fromCharCode(0) + "-" + String.fromCharCode(0x1f) + String.fromCharCode(0x7f) + "]+", "g");
 
   function normalizeText(value) {

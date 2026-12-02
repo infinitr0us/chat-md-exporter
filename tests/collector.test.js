@@ -382,6 +382,343 @@ test("a long, fully rendered conversation is scanned to the end without a trunca
   assert.ok(!conversation.warnings.some((w) => /may be incomplete/.test(w)));
 });
 
+test("a page that puts the scroll back once it reaches the bottom (Kimi, live 2026-12) is not reported as truncated", async () => {
+  const dom = new JSDOM(
+    `<div class="chat-detail-main"><div class="chat-content-list">` +
+      `<div class="chat-content-item chat-content-item-user" data-archer-id="u1"><div class="user-content">question</div></div>` +
+      `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="markdown"><p>answer</p></div></div>` +
+      `</div></div>`,
+    { url: "https://www.kimi.com/chat/restore" },
+  );
+  const document = dom.window.document;
+  const scroller = document.querySelector(".chat-detail-main");
+  const range = 3000 - 400;
+  let top = 0;
+  let anchor = 0;
+  Object.defineProperties(scroller, {
+    scrollHeight: { value: 3000 },
+    clientHeight: { value: 400 },
+    // Like Kimi's reading-position keeper: reaching the bottom triggers a restore
+    // to the last position the page saved, before the DOM goes quiet.
+    scrollTop: {
+      get() { return top; },
+      set(value) {
+        top = Math.max(0, Math.min(value, range));
+        if (top >= range) queueMicrotask(() => { top = anchor; });
+        else anchor = top;
+      },
+    },
+  });
+  const win = { innerHeight: 400, getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }), scrollTo() {} };
+
+  const collected = await collect(document, win);
+  assert.equal(collected.stats.truncated, false);
+  assert.equal(collected.stats.settled, true);
+  assert.ok(collected.stats.passes < 20, `expected a short scan, got ${collected.stats.passes} passes`);
+  const conversation = exporter.extractConversation(document, { url: "https://www.kimi.com/chat/restore", snapshots: collected.snapshots, captureStats: collected.stats });
+  assert.deepEqual(conversation.messages.map((m) => `${m.role}:${m.markdown}`), ["User:question", "Assistant:answer"]);
+  assert.ok(!conversation.warnings.some((w) => /may be incomplete|pass limit/.test(w)), conversation.warnings.join("\n"));
+});
+
+test("a Kimi-like reading-position restore far above the bottom does not loop the scan", async () => {
+  const dom = new JSDOM(
+    `<div class="chat-detail-main"><div class="chat-content-list">` +
+      `<div class="chat-content-item chat-content-item-user" data-archer-id="u1"><div class="user-content">question</div></div>` +
+      `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="markdown"><p>answer</p></div></div>` +
+      `</div></div>`,
+    { url: "https://www.kimi.com/chat/anchor" },
+  );
+  const document = dom.window.document;
+  const scroller = document.querySelector(".chat-detail-main");
+  const range = 20000 - 400;
+  let top = 0;
+  // The saved anchor never moves: the reader was at the top when the export began.
+  Object.defineProperties(scroller, {
+    scrollHeight: { value: 20000 },
+    clientHeight: { value: 400 },
+    scrollTop: {
+      get() { return top; },
+      set(value) {
+        top = Math.max(0, Math.min(value, range));
+        if (top >= range) queueMicrotask(() => { top = 0; });
+      },
+    },
+  });
+  const win = { innerHeight: 400, getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }), scrollTo() {} };
+
+  const collected = await collect(document, win);
+  assert.equal(collected.stats.truncated, false);
+  assert.equal(collected.stats.settled, true);
+  const walk = Math.ceil(range / 340);
+  assert.ok(collected.stats.passes <= walk + 3, `expected one walk down plus two bottom checks, got ${collected.stats.passes} passes`);
+});
+
+test("a virtualized list that bounces back from the bottom is scanned until its last row mounts", async () => {
+  const dom = new JSDOM(`<div class="ds-virtual-list-items"></div>`, { url: "https://chat.deepseek.com/a/chat/s/bounce" });
+  const document = dom.window.document;
+  const list = document.querySelector(".ds-virtual-list-items");
+  const rows = ["Q0", "A0", "Q1", "A1", "Q2", "A2"];
+  const slots = [0, 1].map(() => {
+    const holder = document.createElement("div");
+    const message = document.createElement("div");
+    message.className = "ds-message";
+    holder.appendChild(message);
+    list.appendChild(holder);
+    return { holder, message };
+  });
+  const fill = (top) => {
+    const first = Math.min(rows.length - 2, Math.floor(top / 200));
+    slots.forEach((slot, offset) => {
+      const index = first + offset;
+      slot.holder.setAttribute("data-virtual-list-item-key", String(index));
+      slot.message.innerHTML = index % 2
+        ? `<div class="ds-markdown ds-assistant-message-main-content"><p>${rows[index]}</p></div>`
+        : `<div>${rows[index]}</div>`;
+    });
+  };
+  let scrollTop = 0;
+  let bounces = 3;
+  const setTop = (value) => {
+    const previous = scrollTop;
+    scrollTop = Math.max(0, Math.min(value, 800));
+    // The first bottom requests are put back before the last rows mount.
+    if (scrollTop >= 800 && bounces > 0) {
+      bounces -= 1;
+      queueMicrotask(() => { scrollTop = previous; fill(previous); });
+      return;
+    }
+    fill(scrollTop);
+  };
+  fill(0);
+  Object.defineProperty(document, "scrollingElement", {
+    configurable: true,
+    value: { get scrollHeight() { return 1200; }, clientHeight: 400, get scrollTop() { return scrollTop; }, set scrollTop(v) { setTop(v); } },
+  });
+  const collected = await collect(document, { innerHeight: 400, scrollTo(_l, top) { setTop(top); } });
+  const conversation = exporter.extractConversation(document, { url: "https://chat.deepseek.com/a/chat/s/bounce", snapshots: collected.snapshots });
+
+  assert.deepEqual(conversation.messages.map((m) => m.markdown), rows);
+  assert.equal(collected.stats.truncated, false);
+});
+
+test("a virtualizer whose first window stays mounted while it bounces back from the bottom is not taken as fully mounted", async () => {
+  const dom = new JSDOM(`<div class="ds-virtual-list-items"></div>`, { url: "https://chat.deepseek.com/a/chat/s/first-window" });
+  const document = dom.window.document;
+  const list = document.querySelector(".ds-virtual-list-items");
+  const rows = ["Q0", "A1", "Q2", "A3"];
+  const slots = [0, 1, 2].map(() => {
+    const holder = document.createElement("div");
+    const message = document.createElement("div");
+    message.className = "ds-message";
+    holder.appendChild(message);
+    list.appendChild(holder);
+    return { holder, message };
+  });
+  const fill = (top) => {
+    const first = top >= 700 ? 1 : 0;
+    slots.forEach((slot, offset) => {
+      const index = first + offset;
+      slot.holder.setAttribute("data-virtual-list-item-key", String(index));
+      slot.message.innerHTML = index % 2
+        ? `<div class="ds-markdown ds-assistant-message-main-content"><p>${rows[index]}</p></div>`
+        : `<div>${rows[index]}</div>`;
+    });
+  };
+  let scrollTop = 0;
+  let bounces = 3;
+  const setTop = (value) => {
+    const previous = scrollTop;
+    scrollTop = Math.max(0, Math.min(value, 700));
+    if (scrollTop >= 700 && bounces > 0) {
+      bounces -= 1;
+      queueMicrotask(() => { scrollTop = previous; fill(previous); });
+      return;
+    }
+    fill(scrollTop);
+  };
+  fill(0);
+  Object.defineProperty(document, "scrollingElement", {
+    configurable: true,
+    value: { get scrollHeight() { return 1100; }, clientHeight: 400, get scrollTop() { return scrollTop; }, set scrollTop(v) { setTop(v); } },
+  });
+  const collected = await collect(document, { innerHeight: 400, scrollTo(_l, top) { setTop(top); } });
+  const conversation = exporter.extractConversation(document, { url: "https://chat.deepseek.com/a/chat/s/first-window", snapshots: collected.snapshots });
+
+  assert.deepEqual(conversation.messages.map((m) => m.markdown), rows);
+});
+
+test("a spacer that grows below an earlier bottom before its rows mount makes that bottom stale", async () => {
+  const dom = new JSDOM(
+    `<main id="list"><article data-message-author-role="user" data-message-id="1"><p>q</p></article><article data-message-author-role="assistant" data-message-id="2"><p>a</p></article></main>`,
+    { url: "https://chatgpt.com/c/spacer" },
+  );
+  const document = dom.window.document;
+  let height = 700;
+  let bottomVisits = 0;
+  let grown = false;
+  const scroller = { get scrollHeight() { return height; }, clientHeight: 400, scrollTop: 0 };
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+  const win = {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      if (grown && !document.querySelector("[data-message-id='3']")) {
+        // The new rows mount only on the scroll after the spacer grew.
+        document.getElementById("list").insertAdjacentHTML("beforeend",
+          `<article data-message-author-role="user" data-message-id="3"><p>q2</p></article><article data-message-author-role="assistant" data-message-id="4"><p>a2</p></article>`);
+      }
+      scroller.scrollTop = Math.min(top, height - 400);
+      if (scroller.scrollTop + 400 >= height - 2 && (bottomVisits += 1) === 2) {
+        queueMicrotask(() => { height = 2800; grown = true; });
+      }
+    },
+  };
+
+  const collected = await collect(document, win, { maxPasses: 3 });
+  assert.equal(collected.stats.truncated, true, "the bottom seen at 700 px was not the end of the grown list");
+});
+
+test("turns appearing below an earlier bottom cancel it when the pass budget runs out", async () => {
+  const dom = new JSDOM(
+    `<main id="list"><article data-message-author-role="user" data-message-id="1"><p>q</p></article><article data-message-author-role="assistant" data-message-id="2"><p>a</p></article></main>`,
+    { url: "https://chatgpt.com/c/grow" },
+  );
+  const document = dom.window.document;
+  let height = 700;
+  let grown = false;
+  const scroller = { get scrollHeight() { return height; }, clientHeight: 400, scrollTop: 0 };
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+  const win = {
+    innerHeight: 400,
+    scrollTo(_l, top) {
+      scroller.scrollTop = Math.min(top, height - 400);
+      if (!grown && scroller.scrollTop + 400 >= height - 2) {
+        grown = true;
+        queueMicrotask(() => {
+          height = 2800;
+          document.getElementById("list").insertAdjacentHTML(
+            "beforeend",
+            `<article data-message-author-role="user" data-message-id="3"><p>q2</p></article>`,
+          );
+        });
+      }
+    },
+  };
+
+  const collected = await collect(document, win, { maxPasses: 2 });
+  assert.equal(collected.stats.truncated, true, "the scan ended above the grown list's bottom");
+});
+
+test("rows a virtual list loads during the final wait are scanned instead of skipped (review 2026-12 recheck)", async () => {
+  const url = "https://chat.deepseek.com/a/chat/s/late-rows";
+  const dom = new JSDOM(`<div class="ds-virtual-list-items"></div>`, { url });
+  const document = dom.window.document;
+  const list = document.querySelector(".ds-virtual-list-items");
+  const ROW = 350;
+  let count = 2;
+  let scrollTop = 0;
+  let bottomVisits = 0;
+  const height = () => count * ROW;
+  // Mounts only the rows that intersect the viewport, as DeepSeek does.
+  const render = () => {
+    list.innerHTML = "";
+    for (let index = 0; index < count; index += 1) {
+      if (index * ROW >= scrollTop + 400 || (index + 1) * ROW <= scrollTop) continue;
+      const holder = document.createElement("div");
+      holder.setAttribute("data-virtual-list-item-key", String(index));
+      holder.innerHTML = index % 2
+        ? `<div class="ds-message"><div class="ds-markdown ds-assistant-message-main-content"><p>A${index}</p></div></div>`
+        : `<div class="ds-message"><div>Q${index}</div></div>`;
+      list.appendChild(holder);
+    }
+  };
+  const setTop = (value) => {
+    scrollTop = Math.max(0, Math.min(value, height() - 400));
+    // The rest of the conversation arrives while the collector waits after its
+    // final jump to the bottom (the third bottom visit here).
+    if (scrollTop + 400 >= height() - 2 && (bottomVisits += 1) === 3) {
+      queueMicrotask(() => { count = 10; render(); });
+    }
+    render();
+  };
+  render();
+  Object.defineProperty(document, "scrollingElement", {
+    configurable: true,
+    value: { get scrollHeight() { return height(); }, clientHeight: 400, get scrollTop() { return scrollTop; }, set scrollTop(v) { setTop(v); } },
+  });
+
+  const collected = await collect(document, { innerHeight: 400, scrollTo(_l, top) { setTop(top); } });
+  const conversation = exporter.extractConversation(document, { url, snapshots: collected.snapshots });
+
+  assert.ok(bottomVisits >= 3, "the late rows were triggered");
+  assert.deepEqual(
+    conversation.messages.map((m) => m.markdown),
+    Array.from({ length: 10 }, (_v, index) => `${index % 2 ? "A" : "Q"}${index}`),
+  );
+  assert.equal(collected.stats.truncated, false);
+});
+
+test("a reply streaming at the bottom does not hold the history wait open (live 2026-12)", async () => {
+  const dom = new JSDOM(
+    `<main><article data-message-author-role="user" data-message-id="1"><p>q</p></article><article data-message-author-role="assistant" data-message-id="2"><p>a</p></article></main>`,
+    { url: "https://chatgpt.com/c/streaming-top" },
+  );
+  const document = dom.window.document;
+  let height = 3000;
+  // The page grows on every read, like a reply being written below.
+  const scroller = { get scrollHeight() { height += 40; return height; }, clientHeight: 400, scrollTop: 0 };
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: scroller });
+  const win = { innerHeight: 400, scrollTo(_l, top) { scroller.scrollTop = Math.max(0, top); } };
+
+  const collected = await collect(document, win, { topSettleMs: 500, maxTopMs: 1500, maxPasses: 3 });
+  assert.equal(collected.stats.historyIncomplete, false);
+});
+
+for (const [name, url, html, change, expected] of [
+  [
+    "a Kimi citation's site name",
+    "https://www.kimi.com/chat/hydrate",
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown">` +
+      `<div class="paragraph"><span>Fact.</span><div class="pua-ref-renderer"><a id="cite" href="https://example.com/j" class="pua-ref-cite-tag"></a></div></div></div></div></div></div>`,
+    (document) => document.getElementById("cite").setAttribute("data-site-name", "Journal"),
+    "Fact. [Journal](https://example.com/j)",
+  ],
+  [
+    "a Gemini equation's display class",
+    "https://gemini.google.com/app/hydrate",
+    `<div class="conversation-container" id="c1"><model-response><message-content><div class="markdown">` +
+      `<p>Then:</p><div id="eq" class="math-inline" data-math="x=1">x=1</div></div></message-content></model-response></div>`,
+    (document) => { document.getElementById("eq").className = "math-block"; },
+    "Then:\n\n$$\nx=1\n$$",
+  ],
+  [
+    "a Claude formula's display wrapper",
+    "https://claude.ai/chat/hydrate",
+    `<div data-testid="user-message"><p>q</p></div><div data-testid="assistant-message" data-is-streaming="false"><div class="standard-markdown">` +
+      `<p>Then:</p><span id="w"><span class="katex"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">j = 1</annotation></semantics></math></span></span></div></div>`,
+    (document) => { document.getElementById("w").className = "katex-display"; },
+    "Then:\n\n$$\nj = 1\n$$",
+  ],
+]) {
+  test(`an attribute-only change after the first capture (${name}) refreshes the snapshot`, async () => {
+    const dom = new JSDOM(html, { url });
+    const document = dom.window.document;
+    const scroller = staticScroller(document, 1200);
+    let changed = false;
+    const collected = await collect(document, {
+      innerHeight: 400,
+      scrollTo(_l, top) {
+        scroller.scrollTop = Math.min(top, 800);
+        if (!changed && top > 0) {
+          changed = true;
+          change(document);
+        }
+      },
+    });
+    const conversation = exporter.extractConversation(document, { url, snapshots: collected.snapshots });
+    assert.equal(conversation.messages[conversation.messages.length - 1].markdown, expected);
+  });
+}
+
 test("integration: sanitized Claude fixture exports attachments, artifacts, structure, and repeated prompts", async () => {
   const url = "https://claude.ai/chat/sample";
   const html = fs.readFileSync(path.join(__dirname, "fixtures", "claude-sample.html"), "utf8");

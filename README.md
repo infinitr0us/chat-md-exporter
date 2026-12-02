@@ -53,6 +53,8 @@ Open a single ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversation in Chrome 
 
 User prompts are exported verbatim — line breaks, indentation, and any Markdown you typed are kept as written (an unclosed code fence is closed so it cannot swallow later turns). Assistant replies are converted from the rendered page, with literal characters such as `*`, `<div>`, or a leading `#` escaped so they display exactly as they did on the site.
 
+Math is exported as TeX, `$…$` inline and a `$$` block for each display equation, taken from the source each site embeds (KaTeX or MathJax annotations, or the site's own math attributes). Kimi shows its formulas without that source, so right before an export a small script reads it from the Kimi page itself; it only adds two data attributes to the formula elements. A formula with no source at all is exported as its flattened text, and the export says so. With **Include thinking** on, reasoning is exported as a quote headed **Thinking**, set apart from the answer.
+
 Configure defaults via the **Options** link in the popup (or `chrome://extensions` → Details → Extension options).
 
 Very large conversations are bounded by Chrome extension message limits (the Markdown crosses `chrome.runtime.sendMessage` twice: page → worker → offscreen document); the no-build architecture does not provide an unbounded streaming download path.
@@ -89,7 +91,8 @@ chat-md-exporter-v2/
 │   ├── background.js
 │   ├── content-script.js
 │   ├── exporter-core.js
-│   └── options-defaults.js
+│   ├── options-defaults.js
+│   └── page-math-sources.js      # runs in the Kimi page: copies formula TeX sources into the DOM
 └── tests/
     ├── dom-helpers.js
     ├── background.test.js
@@ -99,6 +102,7 @@ chat-md-exporter-v2/
     ├── rendering.test.js         # Markdown fidelity regressions
     ├── layouts-2026-10.test.js   # ChatGPT and Claude layouts of 2026-10
     ├── visuals-2026-12.test.js   # inline charts, diagrams and apps (placeholders)
+    ├── page-math-sources.test.js # Kimi formula sources read from the page
     └── fixtures/                 # synthetic per-site DOMs for the integration tests
         ├── chatgpt-sample.html
         ├── chatgpt-2026-10-sample.html

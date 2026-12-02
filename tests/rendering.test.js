@@ -136,6 +136,17 @@ test("Gemini prompt lines are joined as lines (not paragraphs) and keep indentat
     "https://gemini.google.com/app/lines",
   );
   assert.equal(conversation.messages[0].markdown, "First line\n\n1. Item\n   - nested");
+
+  // 2026-12 layout: no template padding; the text sits in a <span> after
+  // Angular comment anchors, so its leading spaces are the user's indentation.
+  const line = (text) => `<p dir="auto" class="query-text-line ng-star-inserted"><!----><!----><span class="ng-star-inserted">${text}</span></p>`;
+  const current = extract(
+    `<div class="conversation-container" id="t2"><user-query><div class="query-text">` +
+      `${line("Repeat:")}${line("    indented *x*")}${line(" one space")}` +
+      `</div></user-query></div>`,
+    "https://gemini.google.com/app/lines2",
+  );
+  assert.equal(current.messages[0].markdown, "Repeat:\n    indented *x*\n one space");
 });
 
 test("a fence left open in a user message is closed so it cannot swallow later turns", () => {
@@ -195,6 +206,284 @@ test("Gemini code decoration ignores controls and keeps its language label", () 
     "https://gemini.google.com/app/code",
   );
   assert.equal(conversation.messages[0].markdown, "```python\nprint(1)\n```");
+});
+
+test("DeepSeek code blocks take the banner's language and drop its Copy/Download buttons (live 2026-12)", () => {
+  const banner = (language) =>
+    `<div class="md-code-block-banner-wrap"><div class="md-code-block-banner md-code-block-banner-lite"><div class="_121d384">` +
+    `<div class="d2a24f03"><span class="d813de27">${language}</span></div><div class="d2a24f03 _246a029"><div class="efa13877">` +
+    `<div role="button" class="ds-button" tabindex="0"><div class="ds-button__icon"><svg viewBox="0 0 16 16"><path d="M0 0h16v16z"></path></svg></div>` +
+    `<span class="ds-button__content"><span class="code-info-button-text">Copy</span></span></div>` +
+    `<div role="button" class="ds-button" tabindex="0"><span class="ds-button__content"><span class="code-info-button-text">Download</span></span></div>` +
+    `</div></div></div></div></div>`;
+  const conversation = extract(
+    `<div class="ds-virtual-list-items"><div data-virtual-list-item-key="1"><div class="ds-message"><div class="ds-markdown ds-assistant-message-main-content">` +
+      `<p class="ds-markdown-paragraph">Run:</p>` +
+      `<div class="md-code-block md-code-block-dark">${banner("python")}<pre>import torch\nprint(torch.ones(2))</pre></div>` +
+      `<div class="md-code-block md-code-block-dark">${banner("bash")}<pre>echo hi</pre></div>` +
+      `</div></div></div></div>`,
+    "https://chat.deepseek.com/a/chat/s/code",
+  );
+  assert.equal(
+    conversation.messages[0].markdown,
+    "Run:\n\n```python\nimport torch\nprint(torch.ones(2))\n```\n\n```bash\necho hi\n```",
+  );
+});
+
+test("DeepSeek citation links show the source number without the invisible spacer (live 2026-12)", () => {
+  const cite = (n, href) =>
+    `<span class="_5f9bba8" data-citation-group="1"><a href="${href}" target="_blank" rel="noreferrer" aria-label="${n}">` +
+    `<span class="ds-markdown-cite" style="display: inline;"><span style="opacity: 0; margin: 0px 3.5px;">-</span>` +
+    `<span style="position: absolute;">${n}</span></span></a></span>`;
+  const conversation = extract(
+    `<div class="ds-virtual-list-items"><div data-virtual-list-item-key="1"><div class="ds-message"><div class="ds-markdown ds-assistant-message-main-content">` +
+      `<p class="ds-markdown-paragraph"><span>Released on 11 November.</span>${cite(50, "https://nodejs.org/en/blog/release/v26.13.1")}${cite(6, "https://endoflife.date/nodejs")}</p>` +
+      `</div></div></div></div>`,
+    "https://chat.deepseek.com/a/chat/s/cite",
+  );
+  assert.equal(
+    conversation.messages[0].markdown,
+    "Released on 11 November.[\\[50\\]](https://nodejs.org/en/blog/release/v26.13.1)[\\[6\\]](https://endoflife.date/nodejs)",
+  );
+});
+
+test("Kimi's split sticky-header table exports as one table, and citation tags use the site name (live 2026-12)", () => {
+  const cols = `<colgroup><col><col></colgroup>`;
+  const conversation = extract(
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown">` +
+      `<div class="table markdown-table" role="table" aria-label="Table">` +
+      `<div class="table-header"><table class="header-table has-col-widths" role="presentation">${cols}<thead><tr><th>Area</th><th>Choice</th></tr></thead></table></div>` +
+      `<div class="table-container"><table class="body-table has-col-widths" role="presentation">${cols}<tbody>` +
+      `<tr><td>Capture</td><td>Minimal editor</td></tr><tr><td>Review</td><td>Prompts</td></tr></tbody></table></div></div>` +
+      `<div class="paragraph" dir="auto"><span>Released.</span><div class="pua-ref-renderer pua-ref-renderer--2">` +
+      `<a href="https://nodejs.org/en/blog/release/v26.14.0" target="_blank" class="pua-ref-cite-tag pua-ref-cite-tag--text" data-site-name="Node.js"></a></div></div>` +
+      `</div></div></div></div>`,
+    "https://www.kimi.com/chat/table",
+  );
+  assert.equal(
+    conversation.messages[0].markdown,
+    "| Area | Choice |\n| --- | --- |\n| Capture | Minimal editor |\n| Review | Prompts |\n\nReleased. [Node.js](https://nodejs.org/en/blog/release/v26.14.0)",
+  );
+});
+
+test("an image uploaded with a Kimi prompt is marked by name, without its signed link (live 2026-12)", () => {
+  const conversation = extract(
+    `<div class="chat-content-item chat-content-item-user" data-archer-id="u1"><div class="segment segment-user"><div class="segment-container">` +
+      `<div class="attachment-list"><div class="attachment-list-image single"><div class="image-thumbnail large success"><span class="image-wrapper image-detail">` +
+      `<img class="image-main is-cover" alt="" src="https://www.kimi.com/apiv2-files/sign-obj/kimi-fs%2Ffiles%2Fblob%2Fabc?filename=chart.png&amp;sig=SECRET&amp;t=t"></span></div></div></div>` +
+      `<div class="segment-content"><div class="segment-content-box"><div class="user-content"><span class="user-content__text">Describe this image.</span></div></div>` +
+      `<div class="segment-user-action-row"><div class="segment-user-actions"><div class="simple-button size-small"><span>Edit</span></div></div></div>` +
+      `</div></div></div></div>` +
+      `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown"><p>A chart.</p></div></div></div></div>`,
+    "https://www.kimi.com/chat/upload",
+  );
+  assert.deepEqual(
+    conversation.messages.map((m) => `${m.role}:${m.markdown}`),
+    ["User:[image: chart.png]\n\nDescribe this image.", "Assistant:A chart."],
+  );
+  assert.doesNotMatch(JSON.stringify(conversation.messages), /SECRET|sign-obj/);
+});
+
+test("review 2026-12: inline citation spacing, Gemini edge padding, and headers inside a ChatGPT writing card", () => {
+  const kimi = extract(
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown">` +
+      `<div class="paragraph"><span>See</span><div class="pua-ref-renderer"><a href="https://example.com" class="pua-ref-cite-tag" data-site-name="First"></a></div> <span>next.</span></div>` +
+      `<div class="paragraph"><span>Ends </span><div class="pua-ref-renderer"><a href="https://e.com/2" class="pua-ref-cite-tag" data-site-name="Second"></a></div><span>1. item</span></div>` +
+      `</div></div></div></div>`,
+    "https://www.kimi.com/chat/cite",
+  );
+  assert.equal(kimi.messages[0].markdown, "See [First](https://example.com) next.\n\nEnds [Second](https://e.com/2)1. item");
+
+  const gemini = extract(
+    `<div class="conversation-container" id="t"><user-query><div class="query-text"><p class="query-text-line"> <!----><span>    x</span></p></div></user-query></div>`,
+    "https://gemini.google.com/app/pad",
+  );
+  assert.equal(gemini.messages[0].markdown, "    x");
+
+  const card = renderAssistant(
+    `<div data-oai-writing-block-surface=""><div class="relative"><header><button>Title</button></header>` +
+      `<div class="ProseMirror"><article><header><h2>Abstract</h2></header><p>Text</p></article></div></div></div>`,
+  );
+  assert.equal(card, "#### Abstract\n\nText");
+});
+
+test("with Include thinking on, reasoning is one quote headed Thinking, apart from the answer (2026-12)", () => {
+  const html =
+    `<div class="ds-virtual-list-items"><div data-virtual-list-item-key="1"><div class="ds-message">` +
+    `<div class="ds-think-content"><div class="ds-markdown"><p class="ds-markdown-paragraph">First step.</p></div></div>` +
+    `<div class="search-results"><span>Found 3 web pages</span></div>` +
+    `<div class="ds-think-content"><div class="ds-markdown"><p class="ds-markdown-paragraph">Second step.</p></div></div>` +
+    `<div class="ds-markdown ds-assistant-message-main-content"><blockquote><p>A quote in the answer.</p></blockquote><p><strong>Thinking</strong></p><p>Answer.</p></div>` +
+    `</div></div></div>`;
+  const off = extract(html, "https://chat.deepseek.com/a/chat/s/label");
+  assert.equal(off.messages[0].markdown, "> A quote in the answer.\n\n**Thinking**\n\nAnswer.");
+  const on = extract(html, "https://chat.deepseek.com/a/chat/s/label", { includeThinking: true });
+  assert.equal(
+    on.messages[0].markdown,
+    "> **Thinking**\n>\n> First step.\n>\n> Second step.\n\n> A quote in the answer.\n\n**Thinking**\n\nAnswer.",
+  );
+});
+
+test("display TeX lines that would open a Markdown block are indented, never rewritten (capture audit 2026-12)", () => {
+  const display = (tex) => renderAssistant(`<p>Then</p><span class="katex-display"><span class="katex"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">${tex}</annotation></semantics></math></span></span>`);
+  // A setext underline, a quote, list markers: four spaces keep them inside the paragraph.
+  assert.equal(display("\\ell\n=\nm-z_p."), "Then\n\n$$\n\\ell\n    =\nm-z_p.\n$$");
+  assert.equal(display("\\begin{cases} % split by sign\n&gt; 0 &amp; x\\\\\n- 1 &amp; y\n\\end{cases}"),
+    "Then\n\n$$\n\\begin{cases} % split by sign\n    > 0 & x\\\\\n    - 1 & y\n\\end{cases}\n$$");
+  // The first line too, and the characters themselves never change.
+  assert.equal(display("&gt; 0"), "Then\n\n$$\n    > 0\n$$");
+  assert.equal(display("\\text{a % b\n- followed by a space}"), "Then\n\n$$\n\\text{a % b\n    - followed by a space}\n$$");
+  // Ordinary lines are untouched.
+  assert.equal(display("a &amp;= b\\\\\n&amp;= c"), "Then\n\n$$\na &= b\\\\\n&= c\n$$");
+});
+
+test("flattened math keeps \\not as a readable symbol, and private-use glyphs leave prose (capture audit 2026-12)", () => {
+  const kimi = extract(
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown">` +
+      `<div class="paragraph">Case <span class="katex-wrapper"><span class="katex"><span class="katex-html" aria-hidden="true">i<span class="rlap"><span class="mrel">\uE020</span></span><span class="mrel">=</span>k</span></span></span>.</div>` +
+      `</div></div></div></div>`,
+    "https://www.kimi.com/chat/neq",
+  );
+  assert.equal(kimi.messages[0].markdown, "Case i≠k.");
+  const gemini = extract(
+    `<div class="conversation-container" id="c1"><model-response><message-content><div class="markdown">` +
+      `<p>Latest \uE001LTS\uE801 release, see <a href="https://nodejs.org/en/blog/release">Node.js Releases Blog\uE002</a>.</p>` +
+      `</div></message-content></model-response></div>`,
+    "https://gemini.google.com/app/pua",
+  );
+  assert.equal(gemini.messages[0].markdown, "Latest LTS release, see [Node.js Releases Blog](https://nodejs.org/en/blog/release).");
+  // A terminal-font glyph a reply means (Powerline's branch, U+E0A0) stays, on Gemini and elsewhere.
+  const branch = "";
+  assert.equal(renderAssistant(`<p>The branch is ${branch} on this prompt.</p>`), `The branch is ${branch} on this prompt.`);
+  const geminiGlyph = extract(
+    `<div class="conversation-container" id="c2"><model-response><message-content><div class="markdown"><p>Shown as ${branch}.</p></div></message-content></model-response></div>`,
+    "https://gemini.google.com/app/glyph",
+  );
+  assert.equal(geminiGlyph.messages[0].markdown, `Shown as ${branch}.`);
+});
+
+test("Gemini prompt lines that its editor turned into a list stay single lines (capture audit 2026-12)", () => {
+  const line = (text) => `<p class="query-text-line"><span>${text}</span></p>`;
+  const conversation = extract(
+    `<div class="conversation-container" id="t"><user-query><div class="query-text">` +
+      `${line("Note:")}<ol class="query-numbered-list"><li class="query-numbered-item"><span>not a list item</span></li></ol>${line("```python")}` +
+      `</div></user-query></div>`,
+    "https://gemini.google.com/app/list",
+  );
+  assert.equal(conversation.messages[0].markdown, "Note:\n1. not a list item\n```python\n```");
+});
+
+test("a URL typed in a prompt stays bare; a described link in a reply keeps its syntax (capture audit 2026-12)", () => {
+  const conversation = extract(
+    `<main><article data-message-author-role="user"><div class="whitespace-pre-wrap">a link to <a href="https://example.com">https://example.com</a>, thanks</div></article>` +
+      `<article data-message-author-role="assistant"><div class="markdown prose"><p>See <a href="https://example.com">the hub</a> or <a href="https://example.com">https://example.com</a>.</p></div></article></main>`,
+    "https://chatgpt.com/c/url",
+  );
+  assert.equal(conversation.messages[0].markdown, "a link to https://example.com, thanks");
+  assert.equal(conversation.messages[1].markdown, "See [the hub](https://example.com) or [https://example.com](https://example.com).");
+});
+
+test("ChatGPT's suggested follow-up chips and their hidden sizing copy are not exported (live 2026-12)", () => {
+  const chips = (extra) =>
+    `<div class="flex min-w-0 flex-col items-start sm:flex-row">` +
+    `<button class="relative flex group/suggested-followup"><span>Add installation guidance</span></button>` +
+    `<button class="relative flex group/suggested-followup"><span>Clarify compatibility</span></button>${extra}</div>`;
+  const markdown = renderAssistant(
+    `<p>Thank you.</p><div class="relative mb-4 min-w-0"><div class="relative min-w-0 px-3">` +
+      chips("") +
+      `<div aria-hidden="true" class="pointer-events-none invisible absolute start-0 top-0 w-max">${chips("<button class=\"group/suggested-followup\">Make issues actionable</button>")}</div>` +
+      `</div></div>`,
+  );
+  assert.equal(markdown, "Thank you.");
+});
+
+test("Kimi split tables: header rows outside <thead> are kept, and a body's own header is not doubled", () => {
+  const table = (headerTable, bodyTable) =>
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment-content-box"><div class="markdown-container"><div class="markdown">` +
+    `<div class="table markdown-table" role="table"><div class="table-header">${headerTable}</div><div class="table-container">${bodyTable}</div></div>` +
+    `</div></div></div></div>`;
+  const plainHeader = extract(
+    table(`<table class="header-table"><tbody><tr><th>A</th><th>B</th></tr></tbody></table>`,
+      `<table class="body-table"><tbody><tr><td>1</td><td>2</td></tr></tbody></table>`),
+    "https://www.kimi.com/chat/t1",
+  );
+  assert.equal(plainHeader.messages[0].markdown, "| A | B |\n| --- | --- |\n| 1 | 2 |");
+  const repeated = extract(
+    table(`<table class="header-table"><thead><tr><th>A</th><th>B</th></tr></thead></table>`,
+      `<table class="body-table"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>`),
+    "https://www.kimi.com/chat/t2",
+  );
+  assert.equal(repeated.messages[0].markdown, "| A | B |\n| --- | --- |\n| 1 | 2 |");
+});
+
+test("several files uploaded with a Kimi prompt are each marked in page order (live 2026-12)", () => {
+  const fileCard = (name, ext) =>
+    `<div class="file-card-container normal success"><img class="file-card-icon" src="data:image/svg+xml,%3csvg%3e%3c/svg%3e">` +
+    `<div class="file-card-info"><p class="file-card-info-name">${name}</p><div class="file-card-info-status"><div class="file-card-info-detail">` +
+    `<span class="file-ext">${ext}</span><span class="file-size">175 Bytes</span></div></div></div></div>`;
+  const conversation = extract(
+    `<div class="chat-content-item chat-content-item-user" data-archer-id="u1"><div class="segment segment-user"><div class="segment-container">` +
+      `<div class="attachment-list"><div class="attachment-list-image single"><div class="image-thumbnail large success"><span class="image-wrapper image-detail">` +
+      `<img class="image-main is-cover" alt="" src="https://www.kimi.com/apiv2-files/sign-obj/x?filename=plot.png&amp;sig=SECRET"></span></div></div>` +
+      `<div class="attachment-list-file">${fileCard("notes", "PDF")}${fileCard("slides", "PPTX")}${fileCard("results.v2", "PDF")}${fileCard("results.v2", "CSV")}${fileCard("plain.txt", "TXT")}</div></div>` +
+      `<div class="segment-content"><div class="segment-content-box"><div class="user-content"><span class="user-content__text">Summarize.</span></div></div></div>` +
+      `</div></div></div>`,
+    "https://www.kimi.com/chat/files",
+  );
+  assert.equal(
+    conversation.messages[0].markdown,
+    "[image: plot.png]\n\n[Attachment: notes.pdf]\n\n[Attachment: slides.pptx]\n\n[Attachment: results.v2.pdf]\n\n[Attachment: results.v2.csv]\n\n[Attachment: plain.txt]\n\nSummarize.",
+  );
+});
+
+test("a file uploaded with a Gemini prompt is marked in the user message (live 2026-12)", () => {
+  const preview = (inner) =>
+    `<user-query-file-preview class="query-file-preview"><div>${inner}</div></user-query-file-preview>`;
+  const conversation = extract(
+    `<div class="conversation-container" id="c1"><user-query><span class="user-query-container"><user-query-content><div class="user-query-container">` +
+      `<div class="file-preview-container"><user-query-file-carousel><div class="scrollable-area"><div>` +
+      preview(`<button aria-label="以灯箱形式显示上传的图片" class="preview-image-button"><img data-test-id="uploaded-img" alt="所上传图片的预览图" class="preview-image" src="blob:https://gemini.google.com/x"></button>`) +
+      preview(`<button class="file-preview-button"><span data-test-id="file-name" title="notes.pdf">notes</span><span class="file-type-lr">PDF</span></button>`) +
+      // No title: the name and the shown type are joined.
+      preview(`<button class="file-preview-button"><span data-test-id="file-name">slides</span><span class="file-type-lr">PPTX</span></button>`) +
+      // The card as Gemini renders it (live 2026-12): the button carries the full name.
+      preview(`<div class="new-file-preview-container clickable" data-test-id="uploaded-file"><button class="new-file-preview-file" aria-label="orbit-notes-spec.txt">` +
+        `<div class="extension-label" data-test-id="extension-label">TXT</div><div class="filename-label" data-test-id="filename-label">orbit-notes-spec</div></button></div>`) +
+      `</div></div></user-query-file-carousel></div>` +
+      `<div class="query-text" dir="ltr"><h5 class="cdk-visually-hidden">你说 Describe this image.</h5><p class="query-text-line">Describe this image.</p></div>` +
+      `</div></user-query-content></span></user-query>` +
+      `<model-response><message-content><div class="markdown"><p>A letter M.</p></div></message-content></model-response></div>`,
+    "https://gemini.google.com/app/files",
+  );
+  assert.deepEqual(
+    conversation.messages.map((m) => `${m.role}:${m.markdown}`),
+    ["User:[image]\n\n[Attachment: notes.pdf]\n\n[Attachment: slides.pptx]\n\n[Attachment: orbit-notes-spec.txt]\n\nDescribe this image.", "Assistant:A letter M."],
+  );
+});
+
+test("Gemini display equations (div.math-block) export as display math (live 2026-12)", () => {
+  const conversation = extract(
+    `<div class="conversation-container" id="c1"><user-query><div class="query-text"><p class="query-text-line">q</p></div></user-query>` +
+      `<model-response><message-content><div class="markdown">` +
+      `<p>Inline <span class="math-inline" data-math="x_k">x</span> and:</p>` +
+      `<div class="math-block" data-math="\\begin{aligned} a &amp;= b \\\\ &amp;= c \\end{aligned}"><span class="katex-display"><span class="katex">a=b=c</span></span></div>` +
+      `</div></message-content></model-response></div>`,
+    "https://gemini.google.com/app/display",
+  );
+  assert.equal(
+    conversation.messages[1].markdown,
+    "Inline $x_k$ and:\n\n$$\n\\begin{aligned} a &= b \\\\ &= c \\end{aligned}\n$$",
+  );
+});
+
+test("a ChatGPT writing block exports its content without the title header (live 2026-12)", () => {
+  const markdown = renderAssistant(
+    `<div class="group/writing-block-surface relative" data-oai-writing-block-surface="" data-writing-block-variant="document" data-testid="chatgpt-writing-block">` +
+      `<div class="relative z-[1]"><header class="flex min-w-0 select-none items-center"><div class="ms-2 flex"><button class="no-drag cursor-interaction">` +
+      `<span class="flex min-w-0 items-center" aria-hidden="true"><span class="min-w-0 truncate"><span class="text-tertiary">Orbit Notes — Overview</span></span></span></button></div></header>` +
+      `<div class="mUPWP6aL"><div class="ProseMirror"><h2><span>Orbit Notes — Overview</span></h2><p>Body text.</p></div></div></div></div>`,
+  );
+  assert.equal(markdown, "#### Orbit Notes — Overview\n\nBody text.");
 });
 
 test("code headers retain the English fallback, plausibility limit, and next detection strategy", () => {
@@ -272,6 +561,18 @@ test("exporting while a reply is still streaming is flagged", () => {
   assert.ok(conversation.warnings.some((w) => /still being generated/.test(w)));
 });
 
+test("a ChatGPT turn still in progress (2026-10 layout, live 2026-12) is flagged as streaming", () => {
+  const page = (state) =>
+    `<main><div data-turn-key="t1"><div class="group flex flex-col" data-talvt-turn-state="${state}">` +
+    `<div data-message-author-role="user"><div class="whitespace-pre-wrap">q</div></div>` +
+    `<div data-message-author-role="assistant"><div class="markdown prose"><p>partial</p></div></div>` +
+    `</div></div></main>`;
+  const streaming = extract(page("in_progress"), "https://chatgpt.com/c/streaming");
+  assert.ok(streaming.warnings.some((w) => /still being generated/.test(w)), streaming.warnings.join("\n"));
+  const done = extract(page("complete"), "https://chatgpt.com/c/streaming");
+  assert.ok(!done.warnings.some((w) => /still being generated/.test(w)));
+});
+
 test("an image-only response segment is kept", () => {
   const conversation = extract(
     `<main><div data-test-render-count="1"><div data-testid="user-message"><p>Draw it</p></div></div>` +
@@ -328,4 +629,57 @@ test("a quoted fence line inside a top-level user fence is code, not a closer", 
   assert.equal(conversation.messages[0].markdown, "```markdown\n> ```\n# literal code\n```");
   const markdown = exporter.serializeMarkdown(conversation, { exportedAt: "2026-01-01T00:00:00Z" });
   assert.match(markdown, /### Assistant\n\nNext answer\./, "the following turn stays outside any code block");
+});
+
+test("Kimi's 2026-12 layout keeps the answer when the thinking panel is expanded (review 2026-12 recheck)", () => {
+  // The answer sits under .toolcall-rollup__tail-in, not directly under
+  // .segment-content-box; an expanded panel adds a .markdown of its own.
+  const html = (reasoning) =>
+    `<div class="chat-content-item chat-content-item-user" data-archer-id="u1"><div class="user-content">q</div></div>` +
+    `<div class="chat-content-item chat-content-item-assistant" data-archer-id="a1"><div class="segment segment-assistant"><div class="segment-container"><div class="segment-content"><div class="segment-content-box">` +
+    `<div class="toolcall-rollup"><div class="toolcall-rollup__part toolcall-rollup__flat"><div class="toolcall-flow is-open"><div class="toolcall-flow__body"><div class="toolcall-flow__item">` +
+    `<div class="toolcall-container thinking-container block-container"><div class="process-resize-host toolcall-content">${reasoning}</div></div>` +
+    `</div></div></div></div>` +
+    `<div class="toolcall-rollup__tail is-open toolcall-rollup__part"><div class="toolcall-rollup__tail-in"><div class="markdown-container"><div class="markdown">` +
+    `<div class="paragraph">The answer.</div></div></div></div></div></div>` +
+    `</div></div></div></div></div>`;
+  const expanded = `<div class="markdown-container toolcall-content-text"><div class="markdown"><div class="paragraph">Reasoning step.</div></div></div>`;
+  const url = "https://www.kimi.ai/chat/expanded";
+
+  assert.equal(extract(html(""), url).messages[1].markdown, "The answer.", "collapsed panel");
+  assert.equal(extract(html(expanded), url).messages[1].markdown, "The answer.", "expanded panel, thinking off");
+  assert.equal(
+    extract(html(expanded), url, { includeThinking: true }).messages[1].markdown,
+    "> **Thinking**\n>\n> Reasoning step.\n\nThe answer.",
+    "expanded panel, thinking on",
+  );
+});
+
+test("a display equation inside a paragraph keeps its protective indentation (review 2026-12 recheck)", () => {
+  const span = (tex) => `<span class="katex-display"><span class="katex"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">${tex}</annotation></semantics></math></span></span>`;
+  assert.equal(
+    renderAssistant(`<p>Then ${span("f(x)\n=\nx")} holds.</p>`),
+    "Then\n$$\nf(x)\n    =\nx\n$$\n\nholds.",
+  );
+  // In a list item the indentation adds to the item's own.
+  assert.match(renderAssistant(`<ol><li><p>Step ${span("&gt; 0")}</p></li></ol>`), /^1\. Step\n {3}\$\$\n {7}> 0\n {3}\$\$/);
+  // Code keeps any such character as it is.
+  assert.equal(renderAssistant(`<pre><code>a\u0005b</code></pre>`), "```\na\u0005b\n```");
+});
+
+test("a thinking panel nested in a list item or a quote gets a visible label (review 2026-12 recheck)", () => {
+  const markdown = exporter.extractConversation(
+    new JSDOM(
+      `<main><article data-message-author-role="user"><p>q</p></article><article data-message-author-role="assistant"><div class="markdown prose">` +
+        `<ol><li><div data-testid="thinking"><p>Reasoning in a list.</p></div><p>Item.</p></li></ol>` +
+        `<blockquote><div data-testid="thinking"><p>Reasoning in a quote.</p></div></blockquote><p>Answer.</p>` +
+        `</div></article></main>`,
+      { url: "https://chatgpt.com/c/nested-thinking" },
+    ).window.document,
+    { url: "https://chatgpt.com/c/nested-thinking", includeThinking: true },
+  ).messages[1].markdown;
+  assert.doesNotMatch(markdown, /\u0004/);
+  assert.match(markdown, /^1\. > \*\*Thinking\*\*\n/);
+  assert.match(markdown, /> > \*\*Thinking\*\*\n/);
+  assert.match(markdown, /\n\nAnswer\.$/);
 });
