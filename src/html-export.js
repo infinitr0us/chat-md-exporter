@@ -30,7 +30,7 @@
 
   // Bump whenever this file changes, like the core's CORE_VERSION: the worker
   // re-injects a tab's stale copy when this differs (src/background.js).
-  const HTML_EXPORT_VERSION = 1;
+  const HTML_EXPORT_VERSION = 2;
   const PROMPT_EXCERPT_LENGTH = 90;
   // Token keys after the prefix (see exporter-core's createHtmlTokens): an item
   // index, "b" (table-cell line break), "h" (Thinking label), or an inline
@@ -56,7 +56,10 @@
     }
 
     const tokens = conversation.htmlTokens;
-    const resolver = createTokenResolver(tokens, temml);
+    // Pictures the export took of the page's visuals, by visual key:
+    // { dataUrl, width, height } (CSS pixels), from src/content-script.js.
+    const pictures = options.visualImages && typeof options.visualImages === "object" ? options.visualImages : {};
+    const resolver = createTokenResolver(tokens, temml, pictures);
     const md = createMarkdownRenderer(markdownit, tokens, resolver);
     const exportedAt = normalizeExportedAt(options.exportedAt);
     const title = String(conversation.title || "Conversation");
@@ -71,6 +74,14 @@
     });
 
     const warnings = [...(conversation.warnings || [])];
+    const visuals = tokens.items.filter((item) => item && item.type === "visual");
+    const unpictured = visuals.filter((item) => !pictureFor(pictures, item)).length;
+    if (unpictured > 0) {
+      const one = unpictured === 1;
+      warnings.push(one
+        ? "1 inline visual (a chart, diagram or small app) is shown as a labelled box without a picture: it was not drawn on the page (an app that did not open), not on screen long enough to be captured, or the tab was not in view."
+        : `${unpictured} inline visuals (charts, diagrams or small apps) are shown as labelled boxes without a picture: they were not drawn on the page (an app that did not open), not on screen long enough to be captured, or the tab was not in view.`);
+    }
     if (resolver.stats.mathErrors > 0) {
       const one = resolver.stats.mathErrors === 1;
       warnings.push(one
@@ -325,7 +336,24 @@
     return md;
   }
 
-  function createTokenResolver(tokens, temml) {
+  // The picture taken of a visual item, if it is a well-formed image of this
+  // visual: a picture that names a different title or kind (the collector
+  // records them) belongs to another box. A box whose title is only the
+  // generic fallback (its label was outside the snapshot) cannot tell.
+  const GENERIC_VISUAL_TITLES = new Set(["untitled", "drawing", "canvas drawing", "embedded content"]);
+  function pictureFor(pictures, entry) {
+    const picture = entry && entry.key && Object.prototype.hasOwnProperty.call(pictures, entry.key) ? pictures[entry.key] : null;
+    if (!picture || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(String(picture.dataUrl || ""))) {
+      return null;
+    }
+    const comparable = picture.title != null && !GENERIC_VISUAL_TITLES.has(entry.title);
+    if (comparable && (picture.title !== entry.title || String(picture.kind || "") !== String(entry.kind || ""))) {
+      return null;
+    }
+    return picture;
+  }
+
+  function createTokenResolver(tokens, temml, pictures = {}) {
     const prefix = tokens.prefix;
     const stats = { mathErrors: 0 };
     const mathCache = new Map();
@@ -403,7 +431,16 @@
     function visual(entry, standalone = false) {
       const title = escapeHtml(entry.title || "untitled");
       const kind = entry.kind ? `<span class="visual-kind">${escapeHtml(entry.kind)}</span>` : "";
-      const note = "Not captured: this export does not include visuals yet.";
+      const picture = pictureFor(pictures, entry);
+      if (picture) {
+        const width = Number(picture.width) > 0 ? ` width="${Math.round(picture.width)}"` : "";
+        const height = Number(picture.height) > 0 ? ` height="${Math.round(picture.height)}"` : "";
+        return `<span class="visual visual-pictured" role="figure" aria-label="${escapeAttribute(entry.title || "untitled")}">` +
+          `<img class="visual-picture" src="${picture.dataUrl}" alt="${escapeAttribute(entry.title || "visual")}"${width}${height} loading="lazy">` +
+          `<span class="visual-label"><span class="visual-title">${title}</span>${kind}</span>` +
+          `<span class="visual-note">A picture of the visual as the conversation showed it.</span></span>`;
+      }
+      const note = "Not captured: this visual was not pictured.";
       if (entry.block || standalone) {
         return `<span class="visual" role="figure" aria-label="${escapeAttribute(entry.title || "untitled")}"><span class="visual-label"><span class="visual-title">${title}</span>${kind}</span><span class="visual-note">${note}</span></span>`;
       }
@@ -690,6 +727,8 @@ th { background: var(--surface); }
 .visual-title { font-weight: 600; }
 .visual-kind { font-size: 0.8125rem; color: var(--muted); }
 .visual-note { display: block; margin-top: 4px; font-size: 0.8125rem; color: var(--muted); }
+.visual-pictured { border-style: solid; }
+.visual-picture { display: block; max-width: 100%; height: auto; margin: 0 0 8px; border-radius: 6px; border: 1px solid var(--border); }
 .visual-inline { display: inline-flex; gap: 6px; align-items: baseline; padding: 0 6px; border: 1px dashed var(--border); border-radius: 6px; background: var(--surface); }
 .empty { color: var(--muted); font-style: italic; }
 .warnings { margin-top: 32px; padding: 12px 16px; border: 1px solid var(--warn-border); border-radius: 8px; background: var(--warn-bg); }

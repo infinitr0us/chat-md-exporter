@@ -36,18 +36,25 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 11;
+const EXPECTED_CORE_VERSION = 12;
 // Must match HTML_EXPORT_VERSION in src/html-export.js (checked the same way).
-const EXPECTED_HTML_EXPORT_VERSION = 1;
+const EXPECTED_HTML_EXPORT_VERSION = 2;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
-const activeExports = new Set();
+// tabId -> format of the export running there.
+const activeExports = new Map();
 let creatingOffscreenDocument = null;
 let filenameListenerRegistered = false;
 let sessionDownloadsQueue = Promise.resolve();
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message && message.kind === "capture-visual") {
+    pictureVisibleArea(message, sender)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) }));
+    return true;
+  }
   if (!message || message.kind !== "start-export") {
     return false;
   }
@@ -117,7 +124,10 @@ async function handleStartExport({ tabId, format: requestedFormat }) {
   if (activeExports.has(tabId)) {
     throw new Error("An export is already running for this tab.");
   }
-  activeExports.add(tabId);
+  activeExports.set(tabId, format);
+  if (activeExports.size === 1) {
+    watchTabActivations(true);
+  }
   let execution;
   try {
     await ensureScriptsInjected(tabId, format);
@@ -130,6 +140,9 @@ async function handleStartExport({ tabId, format: requestedFormat }) {
     });
   } finally {
     activeExports.delete(tabId);
+    if (activeExports.size === 0) {
+      watchTabActivations(false);
+    }
   }
 
   const result = execution && execution.result;
@@ -151,6 +164,139 @@ async function handleStartExport({ tabId, format: requestedFormat }) {
     outcome: download.outcome,
     ...(download.reason ? { reason: download.reason } : {}),
   };
+}
+
+// A picture of one visual for the HTML export: a screenshot of the tab (the
+// activeTab grant from the user's click allows it) cropped to the visual's box.
+// Only for a tab whose export is running, and only while that tab is the one
+// in view, since a screenshot shows whatever tab its window shows. Chrome
+// allows two screenshots a second, across all tabs, so they take turns.
+const CAPTURE_INTERVAL_MS = 600;
+const MAX_PICTURE_SIDE = 2000;
+let lastCaptureAt = 0;
+let captureQueue = Promise.resolve();
+
+// Tab switches while an export runs, per window: a screenshot taken across one
+// may show another tab (one that a grant from an earlier click still lets us
+// capture). A switch in another window does not matter.
+const tabActivations = new Map();
+function countTabActivation(info) {
+  const windowId = info && info.windowId;
+  tabActivations.set(windowId, (tabActivations.get(windowId) || 0) + 1);
+}
+function watchTabActivations(on) {
+  const event = chrome.tabs && chrome.tabs.onActivated;
+  if (!event) {
+    return;
+  }
+  if (on) {
+    event.addListener(countTabActivation);
+  } else {
+    event.removeListener(countTabActivation);
+  }
+}
+
+function pictureVisibleArea(message, sender) {
+  const run = captureQueue.then(() => pictureNow(message, sender));
+  captureQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+async function pictureNow(message, sender) {
+  const tab = sender && sender.tab;
+  // Only the page itself (not a frame inside it) during an HTML export.
+  const htmlExportRunning = () => activeExports.get(tab.id) === "html";
+  if (!tab || typeof tab.id !== "number" || !htmlExportRunning() || (sender.frameId != null && sender.frameId !== 0)) {
+    return { ok: false, reason: "no HTML export is running in this tab" };
+  }
+  const rect = message && message.rect;
+  const viewport = message && message.viewport;
+  if (!rect || !viewport || !(viewport.width > 0) || !(rect.width > 0) || !(rect.height > 0)) {
+    return { ok: false, reason: "no area to picture" };
+  }
+  const inView = async () => {
+    const current = await chrome.tabs.get(tab.id);
+    return current && current.active && htmlExportRunning() ? current : null;
+  };
+  if (!(await inView())) {
+    return { ok: false, reason: "the tab is not in view" };
+  }
+  const wait = lastCaptureAt + CAPTURE_INTERVAL_MS - Date.now();
+  if (wait > 0) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  // Again right before and right after the screenshot: the user can switch
+  // tabs at any time, and captureVisibleTab takes the window's active tab.
+  const current = await inView();
+  if (!current) {
+    return { ok: false, reason: "the tab is not in view" };
+  }
+  const activations = tabActivations.get(current.windowId) || 0;
+  lastCaptureAt = Date.now();
+  const shot = await chrome.tabs.captureVisibleTab(current.windowId, { format: "png" });
+  const still = await inView();
+  if ((tabActivations.get(current.windowId) || 0) !== activations || !still || still.windowId !== current.windowId) {
+    return { ok: false, reason: "the tab changed while it was pictured" };
+  }
+  return { ok: true, dataUrl: await cropPicture(shot, rect, viewport) };
+}
+
+// The screenshot is in device pixels; its width over the viewport's CSS width
+// gives the scale (zoom and display scaling included). A box that does not fit
+// the screenshot (the window was resized meanwhile) is an error, not a crop of
+// whatever is there.
+const PNG_SIZE_FOR_WEBP = 1536 * 1024;
+
+async function cropPicture(shot, rect, viewport) {
+  const numbers = [rect.left, rect.top, rect.width, rect.height, viewport.width, viewport.height];
+  if (!numbers.every(Number.isFinite)) {
+    throw new Error("the area to picture is not a number");
+  }
+  const bitmap = await createImageBitmap(await (await fetch(shot)).blob());
+  try {
+    const scale = bitmap.width / viewport.width;
+    if (viewport.height > 0 && Math.abs(bitmap.height / viewport.height - scale) > scale * 0.05) {
+      throw new Error("the window changed size while it was pictured");
+    }
+    const sx = Math.max(0, Math.round(rect.left * scale));
+    const sy = Math.max(0, Math.round(rect.top * scale));
+    const sw = Math.min(bitmap.width - sx, Math.round(rect.width * scale));
+    const sh = Math.min(bitmap.height - sy, Math.round(rect.height * scale));
+    if (sw < 8 || sh < 8) {
+      throw new Error("the area to picture is outside the screenshot");
+    }
+    const factor = Math.min(1, MAX_PICTURE_SIDE / Math.max(sw, sh));
+    const canvas = new OffscreenCanvas(Math.max(1, Math.round(sw * factor)), Math.max(1, Math.round(sh * factor)));
+    canvas.getContext("2d").drawImage(bitmap, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    // PNG keeps a chart's lines and text sharp; a picture that comes out large
+    // (a photo-like app) is kept as WebP when that is smaller.
+    let blob = await canvas.convertToBlob({ type: "image/png" });
+    let type = "image/png";
+    if (blob.size > PNG_SIZE_FOR_WEBP) {
+      try {
+        const webp = await canvas.convertToBlob({ type: "image/webp", quality: 0.92 });
+        if (webp && webp.type === "image/webp" && webp.size < blob.size) {
+          blob = webp;
+          type = "image/webp";
+        }
+      } catch (_error) {
+        // the PNG stands
+      }
+    }
+    return `data:${type};base64,${bytesToBase64(new Uint8Array(await blob.arrayBuffer()))}`;
+  } finally {
+    if (typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+  }
+  return btoa(binary);
 }
 
 async function ensureScriptsInjected(tabId, format = "markdown") {

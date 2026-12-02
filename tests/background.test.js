@@ -147,6 +147,7 @@ function loadBackground(mock) {
       return id;
     },
     clearTimeout: (id) => mock.timers.delete(id),
+    ...(mock.sandboxExtras || {}),
   };
   vm.createContext(sandbox);
   const source = fs.readFileSync(BACKGROUND_PATH, "utf8");
@@ -254,6 +255,201 @@ test("an HTML export whose name Chrome rejects falls back to a .html name", asyn
   const response = await startExport(loadBackground(mock), 13, "html");
   assert.equal(response.ok, true);
   assert.match(mock.state.downloadCalls[1].filename, /^chat-export-\d{8}T\d{6}Z\.html$/);
+});
+
+test("a visual's picture is the tab's screenshot cropped to it, only during an export and while the tab is in view", async () => {
+  const mock = createChromeMock();
+  const drawn = [];
+  const captures = [];
+  let active = true;
+  mock.chrome.tabs = {
+    get: async (id) => ({ id, active, windowId: 7 }),
+    captureVisibleTab: async (windowId, options) => {
+      captures.push([windowId, options.format]);
+      return "data:image/png;base64,iVBORw0KGgo=";
+    },
+  };
+  mock.sandboxExtras = {
+    btoa: (binary) => Buffer.from(binary, "binary").toString("base64"),
+    fetch: async (url) => ({ blob: async () => ({ url }) }),
+    // A 2000 px wide screenshot of a 1000 px wide viewport: scale 2.
+    createImageBitmap: async () => ({ width: 2000, height: 1600, close() {} }),
+    OffscreenCanvas: class {
+      constructor(width, height) { this.width = width; this.height = height; }
+      getContext() { return { drawImage: (...args) => drawn.push(args.slice(1)) }; }
+      async convertToBlob() { return { arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }; }
+    },
+  };
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const ask = (tabId) => new Promise((resolve) => {
+    handler({ kind: "capture-visual", rect: { left: 100, top: 50, width: 300, height: 200 }, viewport: { width: 1000, height: 800 } }, { tab: { id: tabId } }, resolve);
+  });
+
+  assert.equal((await ask(31)).ok, false, "no export is running in that tab");
+  const pending = startExport(handler, 31, "html");
+  await flushMicrotasks();
+  const picture = await ask(31);
+  assert.equal(picture.ok, true);
+  assert.equal(picture.dataUrl, `data:image/png;base64,${Buffer.from([1, 2, 3]).toString("base64")}`);
+  assert.deepEqual(captures, [[7, "png"]]);
+  assert.deepEqual(drawn[0], [200, 100, 600, 400, 0, 0, 600, 400], "the crop is in screenshot pixels");
+  active = false;
+  assert.equal((await ask(31)).ok, false, "a tab out of view is not pictured");
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  assert.equal((await pending).ok, true);
+});
+
+// Review 2026-12-02: the window's active tab can change between the check and
+// the screenshot, and two exports' screenshots must not exceed Chrome's quota.
+function pictureMock() {
+  const mock = createChromeMock();
+  const activated = [];
+  mock.tabState = new Map();
+  mock.captures = [];
+  mock.chrome.tabs = {
+    get: async (id) => ({ id, windowId: 7, active: true, ...(mock.tabState.get(id) || {}) }),
+    captureVisibleTab: async (windowId) => {
+      mock.captures.push(windowId);
+      if (mock.duringCapture) mock.duringCapture();
+      return "data:image/png;base64,iVBORw0KGgo=";
+    },
+    onActivated: {
+      addListener: (fn) => activated.push(fn),
+      removeListener: (fn) => activated.splice(activated.indexOf(fn), 1),
+    },
+  };
+  mock.activate = () => activated.forEach((fn) => fn({ tabId: 99, windowId: 7 }));
+  mock.activationListeners = activated;
+  mock.sandboxExtras = {
+    btoa: (binary) => Buffer.from(binary, "binary").toString("base64"),
+    fetch: async (url) => ({ blob: async () => ({ url }) }),
+    createImageBitmap: async () => ({ width: 1000, height: 800, close() {} }),
+    OffscreenCanvas: class {
+      constructor(width, height) { this.width = width; this.height = height; }
+      getContext() { return { drawImage() {} }; }
+      async convertToBlob() { return { arrayBuffer: async () => new Uint8Array([1]).buffer }; }
+    },
+  };
+  return mock;
+}
+
+const askPicture = (handler, tabId) => new Promise((resolve) => {
+  handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 } }, { tab: { id: tabId } }, resolve);
+});
+
+test("a screenshot taken while the user switched tabs is thrown away", async () => {
+  const mock = pictureMock();
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const pending = startExport(handler, 41, "html");
+  await flushMicrotasks();
+  assert.equal(mock.activationListeners.length, 1, "tab switches are watched while an export runs");
+  mock.duringCapture = () => mock.activate();
+  const picture = await askPicture(handler, 41);
+  assert.equal(picture.ok, false);
+  assert.match(picture.reason, /changed/);
+  assert.equal(mock.captures.length, 1);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  assert.equal((await pending).ok, true);
+  assert.equal(mock.activationListeners.length, 0, "and no longer once it ends");
+});
+
+test("screenshots from two exports take turns at least 600 ms apart", async () => {
+  const mock = pictureMock();
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const first = startExport(handler, 51, "html");
+  const second = startExport(handler, 52, "html");
+  await flushMicrotasks();
+  const pictures = [askPicture(handler, 51), askPicture(handler, 52)];
+  for (let round = 0; round < 20 && mock.captures.length < 1; round += 1) await flushMicrotasks();
+  assert.equal(mock.captures.length, 1, "the second waits for the first");
+  for (let round = 0; round < 20 && mock.timers.size === 0; round += 1) await flushMicrotasks();
+  const waits = [...mock.timers.values()].map((timer) => timer.delay);
+  assert.ok(waits.some((delay) => delay > 500 && delay <= 600), `waits: ${waits.join(", ")}`);
+  for (const [id, timer] of [...mock.timers]) {
+    if (timer.delay > 500 && timer.delay <= 600) {
+      mock.timers.delete(id);
+      timer.callback();
+    }
+  }
+  const results = await Promise.all(pictures);
+  assert.deepEqual(results.map((result) => result.ok), [true, true]);
+  assert.equal(mock.captures.length, 2);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  mock.fireChanged({ id: 2, state: { current: "complete" } });
+  await Promise.all([first, second]);
+});
+
+test("only the page of a tab running an HTML export gets screenshots, and only of an area inside them", async () => {
+  const mock = pictureMock();
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const ask = (tabId, extra = {}) => new Promise((resolve) => {
+    handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 }, ...extra }, { tab: { id: tabId }, frameId: extra.frameId ?? 0 }, resolve);
+  });
+  // Fires the worker's 600 ms spacing timers (the mock never runs timers itself).
+  const settle = async (promise) => {
+    let done = false;
+    let value;
+    promise.then((result) => { done = true; value = result; });
+    for (let round = 0; round < 50 && !done; round += 1) {
+      await flushMicrotasks();
+      for (const [id, timer] of [...mock.timers]) {
+        if (timer.delay <= 600) {
+          mock.timers.delete(id);
+          timer.callback();
+        }
+      }
+    }
+    assert.ok(done, "the request settled");
+    return value;
+  };
+  const markdown = startExport(handler, 61);
+  const html = startExport(handler, 62, "html");
+  await flushMicrotasks();
+  assert.equal((await settle(ask(61))).ok, false, "a Markdown export takes no screenshots");
+  assert.equal((await settle(ask(62, { frameId: 3 }))).ok, false, "a frame inside the page cannot ask");
+  const outside = await settle(ask(62, { rect: { left: 1200, top: 0, width: 100, height: 100 } }));
+  assert.equal(outside.ok, false, "an area right of the screenshot is not cropped to a sliver");
+  assert.equal((await settle(ask(62))).ok, true);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  mock.fireChanged({ id: 2, state: { current: "complete" } });
+  await Promise.all([markdown, html]);
+});
+
+test("a large PNG stays when WebP encoding fails, and a tab switch in another window does not cancel a picture", async () => {
+  const mock = pictureMock();
+  mock.sandboxExtras.OffscreenCanvas = class {
+    constructor(width, height) { this.width = width; this.height = height; }
+    getContext() { return { drawImage() {} }; }
+    async convertToBlob({ type }) {
+      if (type === "image/webp") throw new Error("no WebP encoder");
+      return { type, size: 2 * 1024 * 1024, arrayBuffer: async () => new Uint8Array([7]).buffer };
+    }
+  };
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  const pending = startExport(handler, 71, "html");
+  await flushMicrotasks();
+  // A tab is activated in window 8 while window 7 is pictured.
+  mock.duringCapture = () => mock.activationListeners.forEach((fn) => fn({ tabId: 5, windowId: 8 }));
+  const picture = await askPicture(handler, 71);
+  assert.equal(picture.ok, true, picture.reason);
+  assert.equal(picture.dataUrl, `data:image/png;base64,${Buffer.from([7]).toString("base64")}`);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  await pending;
 });
 
 test("concurrent exports share a single offscreen document creation", async () => {

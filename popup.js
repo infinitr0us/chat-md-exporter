@@ -23,9 +23,11 @@
 
   const progressListener = (message) => {
     if (!message || message.kind !== "export-progress" || !message.info) return;
-    const { snapshotCount, passes, phase } = message.info;
+    const { snapshotCount, passes, phase, visualsPictured } = message.info;
     if (phase === "saving") {
       setStatus("Waiting for you to choose where to save the file.");
+    } else if (phase === "visuals") {
+      setStatus(`Taking pictures of the visuals: ${visualsPictured || 0} so far. Keep this tab in view.`);
     } else if (phase === "finalize") {
       setStatus(`Finalizing — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
     } else {

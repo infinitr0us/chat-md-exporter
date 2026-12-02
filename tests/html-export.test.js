@@ -142,7 +142,7 @@ test("tables, code blocks and visuals", () => {
   const visual = page.querySelector(".visual[role='figure']");
   assert.equal(visual.querySelector(".visual-title").textContent, "Growth chart");
   assert.match(visual.querySelector(".visual-note").textContent, /Not captured/);
-  assert.ok(warnings.some((warning) => /shown as a labelled box; this export does not capture visuals yet/.test(warning)));
+  assert.ok(warnings.some((warning) => /^1 inline visual .* is shown as a labelled box without a picture/.test(warning)));
 });
 
 test("inline formatting is real HTML: sup/sub, and bold that CommonMark would mispair (review 2026-12)", () => {
@@ -424,6 +424,110 @@ test("every script the worker injects passes Chrome's strict UTF-8 check (live t
         `${file} contains the noncharacter U+${codePoint.toString(16).toUpperCase()}`,
       );
     }
+  }
+});
+
+test("an HTML export pictures each visual once and shows the picture in its box (step 3)", async () => {
+  const url = "https://chatgpt.com/c/visuals";
+  const dom = new JSDOM(fs.readFileSync(path.join(__dirname, "fixtures", "chatgpt-visuals-2026-12-sample.html"), "utf8"), { url });
+  const document = dom.window.document;
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: { scrollHeight: 400, clientHeight: 400, scrollTop: 0 } });
+  const pictured = [];
+  const collected = await exporter.collectVirtualizedConversation({
+    document,
+    window: { innerHeight: 400, scrollTo() {} },
+    delayMs: 0,
+    stableSteps: 2,
+    captureVisual: async (element, key) => {
+      pictured.push(key);
+      assert.equal(element.getAttribute("data-chat-exporter-visual"), key);
+      return { dataUrl: "data:image/png;base64,iVBORw0KGgo=", width: 640, height: 360 };
+    },
+  });
+  assert.ok(pictured.length >= 2, `pictured ${pictured.join(", ")}`);
+  assert.equal(new Set(pictured).size, pictured.length, "each visual is pictured once");
+  assert.equal(collected.stats.visualsPictured, pictured.length);
+  const visualImages = collected.pictures;
+  assert.deepEqual(Object.keys(visualImages).sort(), [...pictured].sort());
+  // Each picture names the visual it shows.
+  assert.ok(Object.values(visualImages).every((picture) => typeof picture.title === "string" && picture.title.length > 0));
+
+  const conversation = exporter.extractConversation(document, { url, snapshots: collected.snapshots, target: "html" });
+  const { html, warnings } = htmlExport.serializeHtml(conversation, { exportedAt: EXPORTED_AT, visualImages, ...libraries() });
+  const page = new JSDOM(html).window.document;
+  const boxes = [...page.querySelectorAll(".visual-pictured")];
+  assert.equal(boxes.length, pictured.length);
+  for (const box of boxes) {
+    const image = box.querySelector("img.visual-picture");
+    assert.equal(image.getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=");
+    assert.equal(image.getAttribute("width"), "640");
+  }
+  assert.ok(!warnings.some((warning) => /without a picture/.test(warning)), warnings.join("\n"));
+
+  // Without pictures, the same export names the missing ones.
+  const bare = htmlExport.serializeHtml(conversation, { exportedAt: EXPORTED_AT, ...libraries() });
+  assert.ok(bare.warnings.some((warning) => new RegExp(`^${pictured.length} inline visuals .* without a picture`).test(warning)), bare.warnings.join("\n"));
+
+  // The Markdown export never pictures anything.
+  const markdownDom = new JSDOM(fs.readFileSync(path.join(__dirname, "fixtures", "chatgpt-visuals-2026-12-sample.html"), "utf8"), { url });
+  Object.defineProperty(markdownDom.window.document, "scrollingElement", { configurable: true, value: { scrollHeight: 400, clientHeight: 400, scrollTop: 0 } });
+  const plain = await exporter.collectVirtualizedConversation({ document: markdownDom.window.document, window: { innerHeight: 400, scrollTo() {} }, delayMs: 0, stableSteps: 2 });
+  assert.equal(plain.stats.visualsPictured, undefined);
+  assert.equal(markdownDom.window.document.querySelectorAll("[data-chat-exporter-visual]").length, 0);
+});
+
+// Live test 2026-12-02: a Claude app that did not open (the collapsed "Used
+// Excalidraw: Draw Diagram" row) was pictured as that row.
+test("an app without a frame is boxed without a picture, not pictured as its tool row (step 3)", async () => {
+  const url = "https://claude.ai/chat/app-rows";
+  const dom = new JSDOM(
+    `<title>Apps</title><main>
+       <div data-testid="user-message">Draw it</div>
+       <div data-testid="transcript-row" data-turn-key="r1"><div data-is-streaming="false">
+         <div class="standard-markdown"><p>Drawing.</p></div>
+         <div data-mcp-app-row><button data-testid="tool-cell-row"><div>Used Excalidraw: Draw Diagram</div></button></div>
+         <div class="standard-markdown"><p>And as an app:</p></div>
+         <div data-mcp-app-row><iframe title="Sketch: Load"></iframe></div>
+       </div></div></main>`,
+    { url },
+  );
+  const document = dom.window.document;
+  const [collapsed, framed] = document.querySelectorAll("[data-mcp-app-row]");
+  assert.equal(exporter.visualPictureElement(collapsed), null);
+  assert.equal(exporter.visualPictureElement(framed), framed.querySelector("iframe"));
+
+  Object.defineProperty(document, "scrollingElement", { configurable: true, value: { scrollHeight: 400, clientHeight: 400, scrollTop: 0 } });
+  const pictured = [];
+  const collected = await exporter.collectVirtualizedConversation({
+    document,
+    window: { innerHeight: 400, scrollTo() {} },
+    delayMs: 0,
+    stableSteps: 2,
+    captureVisual: async (element) => {
+      pictured.push(element);
+      return { dataUrl: "data:image/png;base64,iVBORw0KGgo=", width: 640, height: 360 };
+    },
+  });
+  assert.deepEqual(pictured, [framed]);
+  assert.ok(collapsed.getAttribute("data-chat-exporter-visual"), "the collapsed row is still marked");
+
+  const conversation = exporter.extractConversation(document, { url, snapshots: collected.snapshots, target: "html" });
+  const { html, warnings } = htmlExport.serializeHtml(conversation, { exportedAt: EXPORTED_AT, visualImages: collected.pictures, ...libraries() });
+  const page = new JSDOM(html).window.document;
+  assert.equal(page.querySelectorAll(".visual-pictured").length, 1);
+  assert.equal(page.querySelectorAll(".visual").length, 2);
+  assert.ok(warnings.some((warning) => /^1 inline visual .* not drawn on the page/.test(warning)), warnings.join("\n"));
+});
+
+test("a picture that is not a well-formed PNG, JPEG or WebP data URL is ignored (step 3)", () => {
+  const url = "https://chatgpt.com/c/bad-picture";
+  const html = chatgpt("q", `<p>Chart:</p><svg data-chat-exporter-visual="v2-0" role="img" aria-label="Chart"><text>A</text><text>B</text><rect></rect><rect></rect><rect></rect><rect></rect><rect></rect></svg>`);
+  const conversation = exporter.extractConversation(new JSDOM(html, { url }).window.document, { url, target: "html" });
+  for (const dataUrl of ["javascript:alert(1)", "data:image/svg+xml;base64,PHN2Zy8+", 'data:image/png;base64,AAAA" onerror="x']) {
+    const { html: page } = htmlExport.serializeHtml(conversation, { exportedAt: EXPORTED_AT, visualImages: { "v2-0": { dataUrl, width: 10, height: 10 } }, ...libraries() });
+    const document = new JSDOM(page).window.document;
+    assert.equal(document.querySelectorAll(".visual-pictured, img.visual-picture").length, 0, dataUrl);
+    assert.equal(document.querySelectorAll(".visual").length, 1);
   }
 });
 

@@ -655,6 +655,14 @@ test("Kimi's 2026-12 layout keeps the answer when the thinking panel is expanded
   );
 });
 
+test("ChatGPT's file card is one generated-file line and a source chip drops its +N count (live 2026-12)", () => {
+  const markdown = renderAssistant(
+    `<p>Here it is.</p><div id="_r_m3_"><span><button aria-label="Open preview of NeurIPS_Schedule.md" type="button"></button><span><svg></svg><span><span title="NeurIPS_Schedule.md">NeurIPS_Schedule.md</span><span><span>Document</span><span data-markdown-copy="exclude">Open file</span></span></span><span><span><button type="button" aria-label="Download file"><svg></svg></button></span></span></span></span></div>` +
+      `<p>See <a data-testid="chatgpt-citation" href="https://nips.cc/Conferences/2026/Dates"><span><span><span><img src="https://t0.gstatic.com/fav.png" alt=""></span><span>nips.cc</span></span><span>+1</span></span></a>.</p>`,
+  );
+  assert.equal(markdown, "Here it is.\n\n[Generated file: NeurIPS_Schedule.md]\n\nSee [nips.cc](https://nips.cc/Conferences/2026/Dates).");
+});
+
 test("a display equation inside a paragraph keeps its protective indentation (review 2026-12 recheck)", () => {
   const span = (tex) => `<span class="katex-display"><span class="katex"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">${tex}</annotation></semantics></math></span></span>`;
   assert.equal(

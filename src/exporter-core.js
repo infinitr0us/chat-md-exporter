@@ -164,7 +164,7 @@
   const VISUAL_EDGE = "\u0003";
   // Start of a generated link; see finalizeLinkMarks.
   const LINK_MARK = "\u0007";
-  const CORE_VERSION = 11;
+  const CORE_VERSION = 12;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -238,15 +238,11 @@
       );
     }
 
+    // The HTML export's warning depends on which visuals got a picture, which
+    // only its renderer knows (src/html-export.js).
     if (renderStats.visuals > 0) {
       const one = renderStats.visuals === 1;
-      if (html) {
-        warnings.push(
-          one
-            ? "1 inline visual (a chart, diagram or small app) is shown as a labelled box; this export does not capture visuals yet."
-            : `${renderStats.visuals} inline visuals (charts, diagrams or small apps) are shown as labelled boxes; this export does not capture visuals yet.`,
-        );
-      } else {
+      if (!html) {
         warnings.push(
           one
             ? "1 inline visual (a chart, diagram or small app) was exported as a [Visual: ...] placeholder; Markdown cannot hold it."
@@ -839,6 +835,9 @@
       // newlines and indentation are content, and the text is Markdown source as
       // typed, so it is emitted verbatim rather than escaped.
       preserveWhitespace: String(message.role || "").toLowerCase() === "user",
+      // The message's role; preserveWhitespace also turns on inside a reply's
+      // pre-wrap text.
+      userTurn: String(message.role || "").toLowerCase() === "user",
       inTable: false,
       htmlTokens: renderOptions.htmlTokens || null,
     };
@@ -1072,7 +1071,7 @@
 
     const visual = describeVisual(node);
     if (visual) {
-      return visual === VISUAL_SKIP ? "" : renderVisual(visual, state);
+      return visual === VISUAL_SKIP ? "" : renderVisual(visual, state, node);
     }
 
     const tag = node.localName || node.tagName.toLowerCase();
@@ -1125,6 +1124,16 @@
     }
     if (matchesSelector(node, CHATGPT_CITATION_SELECTOR)) {
       return renderCitationChip(node);
+    }
+    const fileCard = state.siteId === "chatgpt" ? chatGptFileCardName(node) : "";
+    if (fileCard) {
+      // A prompt shown verbatim (HTML export) takes the name as it is; elsewhere
+      // it is Markdown text, where a prompt keeps its own characters and a reply
+      // escapes them (an underscore pair would turn into emphasis).
+      const name = state.htmlTokens && state.userTurn
+        ? fileCard
+        : escapeLinkLabel(state.userTurn ? fileCard : escapeMarkdownText(fileCard, () => false));
+      return state.userTurn ? `\n[Attachment: ${name}]\n\n` : `\n[Generated file: ${name}]\n\n`;
     }
     if (matchesSelector(node, ".chat-content-item-user .attachment-list")) {
       return renderKimiAttachments(node);
@@ -1303,12 +1312,58 @@
   // detail (the query, or the page it read); keep them apart in the text.
   const CLAUDE_STATUS_DETAIL_SELECTOR = "[data-cds='TurnStatus'] [id$='-meta']";
 
+  // ChatGPT's file card (live 2026-12): a preview button whose label names the
+  // file ("Open preview of notes.md", localized), the name in a titled span,
+  // then a kind label ("Document") and an "Open file" action. The file name is
+  // the content; the labels would otherwise run into it ("notes.mdDocument").
+  // Only a card: an empty preview button whose label holds the name with an
+  // action around it (the name comes first in some languages), no block
+  // content, and little text beyond the name (a kind label and the actions),
+  // so a paragraph or code block that happens to hold a labelled button is
+  // never taken for one.
+  function chatGptFileCardName(node) {
+    const button = directChildren(node).find((child) => child.localName === "button" && attr(child, "aria-label"));
+    if (!button || cleanInline(button.textContent || "").length > 0) {
+      return "";
+    }
+    const blocks = "p, pre, code, table, ul, ol, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, iframe, canvas, img";
+    if (matchesSelector(node, blocks) || queryOne(node, blocks)) {
+      return "";
+    }
+    const titled = queryOne(node, "span[title]");
+    const name = titled ? cleanInline(attr(titled, "title")) : "";
+    const label = cleanInline(attr(button, "aria-label"));
+    if (!name || !/\.[A-Za-z0-9]{1,8}$/.test(name) || !label.includes(name) || label.length <= name.length) {
+      return "";
+    }
+    // Besides the name, a card shows only a kind label ("Document") and its
+    // actions (marked as not copied), each in an element of its own; loose
+    // text or a sentence means this is not a card.
+    if ([...node.childNodes].some((child) => child.nodeType === TEXT_NODE && cleanInline(child.textContent || "").length > 0)) {
+      return "";
+    }
+    const rest = node.cloneNode(true);
+    for (const skipped of queryAll(rest, "span[title], [data-markdown-copy='exclude'], button")) {
+      skipped.remove();
+    }
+    const other = cleanInline(rest.textContent || "");
+    return other.length <= 24 && other.split(/\s+/).filter(Boolean).length <= 2 ? name : "";
+  }
+
   // A source chip: favicon, source name, and a hidden "+N" count of further
   // sources. Only the name and the link are content.
   function renderCitationChip(node) {
     const label = node.cloneNode(true);
     for (const decoration of queryAll(label, "img, svg, [aria-hidden='true']")) {
       decoration.remove();
+    }
+    // The "+N" count of further sources is chrome; ChatGPT shows it as plain
+    // text at some widths (live 2026-12, "nips.cc+1"). It is its own element;
+    // a name that ends in "+digits" itself ("C++20") keeps them.
+    for (const count of queryAll(label, "*")) {
+      if (count.children.length === 0 && /^\+\d+$/.test(cleanInline(count.textContent || ""))) {
+        count.remove();
+      }
     }
     const name = cleanInline(label.textContent || "");
     const href = resolveUrl(node, "href");
@@ -1556,14 +1611,17 @@
     return false;
   }
 
-  function renderVisual(visual, state) {
+  function renderVisual(visual, state, node) {
     state.renderStats.visuals = (state.renderStats.visuals || 0) + 1;
     const label = state.htmlTokens
       ? htmlToken(state, {
         type: "visual",
+        // Normalized as visualIdentity does, which the picture is checked against.
         title: cleanInline(String(visual.title || "untitled").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")) || "untitled",
         kind: cleanInline(String(visual.kind || "").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")),
         block: Boolean(visual.block),
+        // The picture the export took of it, if any (see VISUAL_KEY_ATTRIBUTE).
+        key: node ? attr(node, VISUAL_KEY_ATTRIBUTE) : "",
       })
       : `[Visual: ${visualLabelText(visual.title || "untitled")}${visual.kind ? ` (${visualLabelText(visual.kind)})` : ""}]`;
     const details = visual.details
@@ -2971,6 +3029,8 @@
         attr(element, "width"), attr(element, "height"), attr(element, "data-conversation-learning-type"),
         // Covers what the attributes above miss: a hidden ancestor, inline sizes.
         isExportedVisual(element) ? "visual" : "",
+        // The picture key the HTML export gave it (a recycled node gets a new one).
+        attr(element, VISUAL_KEY_ATTRIBUTE),
       ].join("\u0000"))
       .join("\u0001");
     return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${displayWrappers}:${links.length}:${hashString(links)}:${files.length}:${hashString(files)}:${visuals.length}:${hashString(visuals)}`;
@@ -3043,9 +3103,77 @@
     };
     let revision = 0;
     let turnCount = 0;
+    let entrySequence = 0;
     // The first mounted turn: history loading at the top changes it (or the
     // count); a reply still streaming at the bottom changes neither.
     let firstTurnSignature = "";
+
+    // Pictures of visuals (HTML export only): options.captureVisual(element,
+    // key) shows the element and screenshots it, resolving to the picture
+    // ({ dataUrl, width, height }) or null. A visual the export will show is
+    // marked with its key while its turn is captured, so the clone carries the
+    // key; it is pictured once, retried once, and a remounted copy of a pictured
+    // visual (a virtualized list) is not pictured again. A picture is kept only
+    // if the same visual of the same turn is still there after it was taken.
+    const captureVisual = typeof options.captureVisual === "function" ? options.captureVisual : null;
+    const pictureOptions = { includeThinking: !!options.includeThinking };
+    let pictureSiteId = "";
+    try {
+      const site = detectSite(String((doc.location && doc.location.href) || ""));
+      pictureSiteId = site ? site.id : "";
+    } catch (_error) {
+      pictureSiteId = "";
+    }
+    const pictures = {};
+    const pendingVisuals = new Map();
+    // key -> { element, identity } of the visual the picture shows.
+    const picturedVisuals = new Map();
+    const visualAttempts = new Map();
+    const forgetPicture = (key) => {
+      picturedVisuals.delete(key);
+      visualAttempts.delete(key);
+      delete pictures[key];
+    };
+    const markVisuals = (turn, entry) => {
+      findIncludedVisuals(turn.node, turn.role, pictureSiteId, pictureOptions).forEach((visual, index) => {
+        const key = `v${entry.id}-${index}`;
+        if (visual.getAttribute(VISUAL_KEY_ATTRIBUTE) !== key) {
+          visual.setAttribute(VISUAL_KEY_ATTRIBUTE, key);
+        }
+        const identity = visualIdentityKey(visual);
+        const done = picturedVisuals.get(key);
+        // A visual inserted before a pictured one in the same turn shifts the
+        // keys: the picture belongs to whatever now holds the key only if it is
+        // the same visual (a remount leaves the old element disconnected).
+        // An app whose frame collapsed since (only its tool row is left) keeps
+        // the picture of what it showed; the export checks its title again.
+        const movedElsewhere = done && done.element !== visual && done.element.isConnected && contains(turn.node, done.element);
+        if (done && (movedElsewhere || (done.identity !== identity && visualPictureElement(visual)))) {
+          forgetPicture(key);
+        }
+        // An app whose frame has not appeared is queued when a later pass
+        // finds the frame.
+        if (!picturedVisuals.has(key) && (visualAttempts.get(key) || 0) < 2 && visualPictureElement(visual)) {
+          pendingVisuals.set(key, { element: visual, entry, turnNode: turn.node, identity });
+        }
+      });
+    };
+    // The visual is still the one queued: same element and description, under
+    // the same turn, which still shows the same message (a virtualizer can
+    // recycle a turn's node, or the visual's, for another message).
+    const stillShows = (key, item) => {
+      if (!item.element.isConnected || !item.turnNode.isConnected || attr(item.element, VISUAL_KEY_ATTRIBUTE) !== key) {
+        return false;
+      }
+      if (!contains(item.turnNode, item.element) || byNode.get(item.turnNode) !== item.entry) {
+        return false;
+      }
+      if (visualIdentityKey(item.element) !== item.identity) {
+        return false;
+      }
+      const turn = listConversationTurns(doc).find((candidate) => candidate.node === item.turnNode);
+      return Boolean(turn) && turn.signature === item.entry.signature;
+    };
 
     const addToSignature = (entry) => {
       const list = bySignature.get(entry.signature) || [];
@@ -3120,7 +3248,9 @@
       if (reusable) {
         return reusable;
       }
+      entrySequence += 1;
       const entry = {
+        id: entrySequence,
         signature: turn.signature,
         role: turn.role,
         clone: null,
@@ -3156,6 +3286,9 @@
         }
         byNode.set(turn.node, entry);
         passEntries.push(entry);
+        if (captureVisual) {
+          markVisuals(turn, entry);
+        }
 
         const fingerprint = snapshotFingerprint(turn.node);
         if (entry.clone && entry.fingerprint === fingerprint) {
@@ -3183,9 +3316,49 @@
           snapshotCount: entries.size,
           scrollHeight: Number(scroller.scrollHeight || 0),
           phase,
+          ...(captureVisual ? { visualsPictured: picturedVisuals.size } : {}),
         });
       } catch (_error) {
         // swallow progress-listener errors so they cannot abort capture
+      }
+    };
+
+    // Picture the visuals this pass found, then return to the scan position.
+    const takePictures = async (passes) => {
+      if (!captureVisual || pendingVisuals.size === 0) {
+        return;
+      }
+      const resume = position();
+      let moved = false;
+      // Before the first picture too, so the reader is asked to keep the tab in
+      // view while it is taken.
+      report(passes, "visuals");
+      for (const [key, item] of [...pendingVisuals]) {
+        pendingVisuals.delete(key);
+        // A visual unmounted or recycled since (a virtualized list) is queued
+        // again when its turn is captured again.
+        if (picturedVisuals.has(key) || !stillShows(key, item)) {
+          continue;
+        }
+        visualAttempts.set(key, (visualAttempts.get(key) || 0) + 1);
+        moved = true;
+        let picture = null;
+        try {
+          picture = await captureVisual(item.element, key);
+        } catch (_error) {
+          picture = null;
+        }
+        if (picture && typeof picture === "object" && typeof picture.dataUrl === "string" && stillShows(key, item)) {
+          // The description goes with the picture, so the export can check that
+          // the box it lands in is this visual's.
+          pictures[key] = { ...picture, ...visualIdentity(item.element) };
+          picturedVisuals.set(key, { element: item.element, identity: item.identity });
+        }
+        report(passes, "visuals");
+      }
+      if (moved) {
+        moveTo(resume);
+        await waitForQuietDom(doc, win, delayMs);
       }
     };
 
@@ -3233,6 +3406,9 @@
         await delay(delayMs);
         capture("up");
       }
+      // The visuals at the top, before the scan moves on and a virtualized list
+      // reuses their nodes.
+      await takePictures(0);
 
       // The pass budget scales with the page instead of a fixed count, so a long
       // conversation is scanned to the end rather than flagged as truncated.
@@ -3273,6 +3449,7 @@
             await waitForQuietDom(doc, win, delayMs);
             capture("up");
             report(passes, "scroll");
+            await takePictures(passes);
             stable = 0;
             reachedBottom = false;
             bottomHeight = 0;
@@ -3331,6 +3508,9 @@
           lastHeight = Number(scroller.scrollHeight || 0);
           lastSize = entries.size;
           lastRevision = revision;
+          // After the pass's own reading, so the pictures' scrolling cannot
+          // disturb its bottom and bounce checks.
+          await takePictures(passes);
         }
 
         // The final jump does not count as reaching the bottom: on a virtualized
@@ -3339,6 +3519,7 @@
         await delay(delayMs);
         capture();
         report(passes, "finalize");
+        await takePictures(passes);
 
         // More than a screen appeared below the bottom during that last wait (a
         // virtual list loading rows late): the jump skipped them, so scan on from
@@ -3376,12 +3557,13 @@
         // still changing at the bottom (a streaming reply) is reported
         // separately by the caller, not as truncation.
         truncated: !reachedBottom,
+        ...(captureVisual ? { visualsPictured: picturedVisuals.size } : {}),
         settled: stable >= stableSteps,
         // Older history was still loading when the top-of-list wait timed out.
         historyIncomplete: !historySettled,
       };
 
-      return { snapshots, stats };
+      return { snapshots, stats, ...(captureVisual ? { pictures } : {}) };
     } finally {
       // Always put the user's scroll position back, even when capture fails midway.
       if (options.restorePosition) {
@@ -3588,10 +3770,11 @@
       scroller === ownerDocument.documentElement ||
       scroller === ownerDocument.body;
 
+    // Only the vertical position moves; the reader's horizontal one stays.
     if (!isDocumentScroller) {
       if (typeof scroller.scrollTo === "function") {
         try {
-          scroller.scrollTo({ left: 0, top: target, behavior: "auto" });
+          scroller.scrollTo({ left: Number(scroller.scrollLeft) || 0, top: target, behavior: "auto" });
           return;
         } catch (_error) {
           // fall through to assigning scrollTop for minimal DOM implementations
@@ -3602,7 +3785,7 @@
     }
 
     if (win && typeof win.scrollTo === "function") {
-      win.scrollTo(0, Math.max(0, target));
+      win.scrollTo(Number(win.scrollX != null ? win.scrollX : win.pageXOffset) || 0, Math.max(0, target));
     } else if (scroller) {
       scroller.scrollTop = Math.max(0, target);
     }
@@ -3743,6 +3926,88 @@
   function isExportedVisual(element) {
     const visual = describeVisual(element);
     return Boolean(visual) && visual !== VISUAL_SKIP;
+  }
+
+  // The HTML export pictures each visual (src/content-script.js takes a
+  // screenshot of it). The collector marks a visual with this key, its turn's
+  // entry and its place among the turn's visuals, so the snapshot clone and the
+  // picture find each other.
+  const VISUAL_KEY_ATTRIBUTE = "data-chat-exporter-visual";
+
+  // The outermost exported visuals inside a turn, in document order.
+  function findExportedVisuals(root) {
+    const candidates = queryAll(root, `iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
+      .filter(isExportedVisual);
+    return candidates.filter((node) => !candidates.some((other) => other !== node && contains(other, node)));
+  }
+
+  // The exported visuals of a live turn that the export will show: inside the
+  // message segments the site's adapter keeps, and not inside anything the
+  // renderer drops (a thinking panel while thinking is left out, UI chrome).
+  function findIncludedVisuals(turnNode, role, siteId, renderOptions = {}) {
+    const visuals = findExportedVisuals(turnNode);
+    if (visuals.length === 0) {
+      return visuals;
+    }
+    const adapter = SITE_ADAPTERS[siteId] || SITE_ADAPTERS.chatgpt;
+    let segments;
+    try {
+      // A single-node message is narrowed to its content root, as the
+      // renderer does (renderMessageMarkdown).
+      segments = adapter
+        .refine(turnNode, role, renderOptions)
+        .flatMap((message) => (message.nodes && message.nodes.length > 0 ? message.nodes : [message.node && findContentNode(message.node)]))
+        .filter(Boolean);
+    } catch (_error) {
+      // Unknown which visuals the export shows: picture none.
+      return [];
+    }
+    const state = { includeThinking: !!renderOptions.includeThinking };
+    return visuals.filter((visual) => {
+      const segment = segments.find((candidate) => candidate === visual || contains(candidate, visual));
+      if (!segment) {
+        return false;
+      }
+      for (let node = visual; node; node = node === segment ? null : node.parentElement) {
+        if (isRemovableNode(node, state)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  // A visual's title and kind as its box shows them (see renderVisual).
+  function visualIdentity(node) {
+    const visual = describeVisual(node);
+    const described = visual && visual !== VISUAL_SKIP ? visual : {};
+    return {
+      title: cleanInline(String(described.title || "untitled").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")) || "untitled",
+      kind: cleanInline(String(described.kind || "").replace(/\p{Co}/gu, "").replace(/\s+/g, " ")),
+    };
+  }
+
+  // The description plus what is drawn: a frame's source tells two frames with
+  // the same title apart (and a frame reused for another app).
+  function visualIdentityKey(node) {
+    const { title, kind } = visualIdentity(node);
+    const drawing = visualPictureElement(node);
+    const source = drawing ? attr(drawing, "src") || attr(drawing, "data-src") : "";
+    return `${title}\u0000${kind}\u0000${source}`;
+  }
+
+  // The element whose pixels are the visual: a chart's drawing (its title and
+  // notes are exported as text), an app's frame, or the visual itself. An app
+  // without a frame (a collapsed "Used <app>" row, an app that did not load)
+  // has nothing drawn to picture: null.
+  function visualPictureElement(node) {
+    if (matchesSelector(node, CHATGPT_CHART_SELECTOR)) {
+      return queryOne(node, "[role='img']") || queryOne(node, "svg") || node;
+    }
+    if (matchesSelector(node, `${CLAUDE_APP_ROW_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)) {
+      return queryOne(node, "iframe");
+    }
+    return node;
   }
 
   function dedupeContained(nodes) {
@@ -4022,6 +4287,7 @@
     extractConversation,
     listConversationTurns,
     serializeMarkdown,
+    visualPictureElement,
     // Not part of the extension contract; exposed so tests can exercise pure
     // helpers at scales that would be impractical through a DOM.
     __internals: { orderByPrecedence },
