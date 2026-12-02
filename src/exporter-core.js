@@ -65,6 +65,8 @@
     // Claude icons (e.g. the code block's Copy button) are icon-font glyphs:
     // private-use characters that would leak into the text as junk.
     "[data-cds='Icon']",
+    // ChatGPT's "Give feedback" button beside a learning module (2026-12).
+    "[data-conversation-component] ~ * [data-slot='popover-trigger']",
   ];
 
   // Thinking/tool-call/reasoning blocks. Stripped by default; preserved when the
@@ -124,6 +126,7 @@
   const BLOCK_TAGS = new Set([
     "address", "article", "aside", "blockquote", "code-block", "dd", "details", "div",
     "dl", "dt", "figcaption", "figure", "footer", "generated-file", "h1", "h2", "h3",
+    "immersive-entry-chip",
     "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
     "summary", "table", "ul",
   ]);
@@ -140,7 +143,7 @@
   // ("\" + newline) at the end, so a break at a block's edge can be dropped
   // without confusing it with a literal trailing backslash in the text.
   const HARD_BREAK = "\u0002";
-  const CORE_VERSION = 8;
+  const CORE_VERSION = 9;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -189,7 +192,7 @@
       : adapter.listTurns(doc).flatMap((turn) => adapter.refine(turn.node, turn.role, renderOptions));
 
     const filledMessages = fillUnknownRoles(rawMessages, warnings);
-    const renderStats = { thinkingBlocks: 0 };
+    const renderStats = { thinkingBlocks: 0, visuals: 0 };
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
@@ -206,6 +209,15 @@
       // exporting nothing for an option the user turned on.
       warnings.push(
         "\"Include thinking\" is on, but no thinking/reasoning content was found on the page. Expand the thinking panels before exporting; some sites do not expose it at all.",
+      );
+    }
+
+    if (renderStats.visuals > 0) {
+      const one = renderStats.visuals === 1;
+      warnings.push(
+        one
+          ? "1 inline visual (a chart, diagram or small app) was exported as a [Visual: ...] placeholder; Markdown cannot hold it."
+          : `${renderStats.visuals} inline visuals (charts, diagrams or small apps) were exported as [Visual: ...] placeholders; Markdown cannot hold them.`,
       );
     }
 
@@ -527,6 +539,9 @@
             "[data-is-streaming] .standard-markdown",
             `.font-claude-response ${CLAUDE_ARTIFACT_SELECTOR}`,
             `[data-is-streaming] ${CLAUDE_ARTIFACT_SELECTOR}`,
+            // Inline visuals sit between the Markdown segments too (2026-12).
+            `.font-claude-response ${CLAUDE_APP_ROW_SELECTOR}`,
+            `[data-is-streaming] ${CLAUDE_APP_ROW_SELECTOR}`,
           ].join(", "),
         ),
       ).filter(hasSubstantiveContent),
@@ -730,7 +745,7 @@
     const state = {
       warnings,
       includeThinking: !!renderOptions.includeThinking,
-      renderStats: renderOptions.renderStats || { thinkingBlocks: 0 },
+      renderStats: renderOptions.renderStats || { thinkingBlocks: 0, visuals: 0 },
       codeBlocks: [],
       // User turns are plain text the site shows with white-space: pre-wrap; their
       // newlines and indentation are content, and the text is Markdown source as
@@ -870,6 +885,11 @@
       return math.tex
         ? formatMath(math.tex, math.display)
         : escapeMarkdownText(normalizeText(math.fallbackText || ""), () => false);
+    }
+
+    const visual = describeVisual(node);
+    if (visual) {
+      return visual === VISUAL_SKIP ? "" : renderVisual(visual, state);
     }
 
     const tag = node.localName || node.tagName.toLowerCase();
@@ -1061,6 +1081,161 @@
     return `[Artifact: ${escapeLinkLabel(title || "untitled")}${kind ? ` (${escapeLinkLabel(kind)})` : ""}]\n\n`;
   }
 
+  // Inline visuals: charts, diagrams and small apps a site draws inside a reply.
+  // Markdown cannot hold them, so each becomes a labelled placeholder (counted
+  // for an export warning) instead of vanishing or leaking its labels as text.
+  // Claude: an MCP App row (the visual's frame, or a tool row when no frame shows).
+  const CLAUDE_APP_ROW_SELECTOR = "[data-mcp-app-row]";
+  // ChatGPT: the built-in learning modules and charts its replies' genui markers
+  // expand to, drawn in the page itself. Only the "learning" component is known
+  // to be a module; other components keep their normal rendering.
+  const CHATGPT_MODULE_SELECTOR = "[data-conversation-component='learning'], [data-learning-block='true']";
+  const CHATGPT_CHART_SELECTOR = "[data-chart-content-reference]";
+  // Gemini: a Canvas entry (an app preview in a frame, or a document chip).
+  const GEMINI_CANVAS_SELECTOR = "immersive-entry-chip";
+  const VISUAL_SKIP = { skip: true };
+
+  // A placeholder description for a visual block, VISUAL_SKIP for a drawing with
+  // nothing to say (an icon), or null when the node is not a visual.
+  function describeVisual(node) {
+    if (matchesSelector(node, CLAUDE_APP_ROW_SELECTOR)) {
+      return describeClaudeAppRow(node);
+    }
+    if (matchesSelector(node, CHATGPT_MODULE_SELECTOR)) {
+      return describeChatGptModule(node);
+    }
+    if (matchesSelector(node, CHATGPT_CHART_SELECTOR)) {
+      return describeChatGptChart(node);
+    }
+    if (matchesSelector(node, GEMINI_CANVAS_SELECTOR)) {
+      return describeGeminiCanvas(node);
+    }
+    switch (node.localName) {
+      case "svg":
+        return describeInlineSvg(node);
+      case "canvas":
+        return describeCanvas(node);
+      case "iframe":
+        return describeFrame(node);
+      default:
+        return null;
+    }
+  }
+
+  function describeClaudeAppRow(node) {
+    // The frame's title is "<app>: <visual title>"; without a frame, the tool row
+    // reads "Used <app>: <tool title>".
+    const frame = queryOne(node, "iframe");
+    const toolRow = queryOne(node, "[data-testid='tool-cell-row']");
+    const label = cleanInline(
+      (frame && attr(frame, "title")) || (toolRow ? String(toolRow.textContent || "").replace(/^\s*Used\s+/i, "") : ""),
+    );
+    const nameNode = queryOne(node, "[id^='mcp-app-frame-name-']");
+    const split = /^([^:]{1,60}):\s*(.+)$/.exec(label);
+    return {
+      title: split ? split[2] : label,
+      kind: cleanInline((nameNode && nameNode.textContent) || (split ? split[1] : "")),
+      details: [],
+    };
+  }
+
+  function describeChatGptModule(node) {
+    const type = attr(node, "data-conversation-learning-type") || "learning module";
+    // The headline formula and the caption lines are the module's text at its
+    // current setting; the controls and the drawing are left out.
+    const formula = queryAll(node, "[role='math']").find(
+      (math) => !closestWithin(math, "[data-learning-block-caption-line], [data-input-selector-group], .control-panel", node),
+    );
+    const captions = queryAll(node, "[data-learning-block-caption-line]");
+    return {
+      title: humanizeIdentifier(type),
+      kind: "interactive module",
+      details: [...(formula ? [{ node: formula, math: true }] : []), ...captions.map((caption) => ({ node: caption }))],
+    };
+  }
+
+  function describeChatGptChart(node) {
+    const section = queryOne(node, "section") || node;
+    const header = section.firstElementChild;
+    const heading = header ? directChildren(header).find((child) => child.localName !== "p") : null;
+    const figure = queryOne(node, "[role='img'][aria-label]");
+    const title = cleanInline(
+      (heading && heading.textContent) || (figure ? attr(figure, "aria-label").replace(/\s+chart$/i, "") : ""),
+    );
+    // Subtitle and footnote; the axis ticks, legend and the screen-reader list of
+    // data points stay out.
+    const notes = queryAll(section, "p").filter(
+      (paragraph) => !closestWithin(paragraph, "[role='img'], .sr-only, [data-block-actions]", section),
+    );
+    return { title, kind: "chart", details: notes.map((paragraph) => ({ node: paragraph })) };
+  }
+
+  function describeGeminiCanvas(node) {
+    const frame = queryOne(node, "iframe");
+    const titleNode = queryOne(node, ".title") || queryOne(node, "[data-test-id*='title']");
+    return {
+      title: cleanInline((titleNode && titleNode.textContent) || (frame && attr(frame, "title")) || ""),
+      kind: frame || queryOne(node, "web-preview") ? "Canvas app" : "Canvas",
+      details: [],
+    };
+  }
+
+  function describeInlineSvg(node) {
+    if (attr(node, "aria-hidden") === "true") {
+      return VISUAL_SKIP;
+    }
+    const titleNode = directChildren(node).find((child) => child.localName === "title");
+    const name = cleanInline(attr(node, "aria-label") || (titleNode && titleNode.textContent) || "");
+    // A drawing with text of its own (labels, axes) is a chart or a diagram; so is
+    // one with an accessible name and enough shapes. Anything else is an icon,
+    // whose <title> must not leak into the prose.
+    const drawsText = queryAll(node, "text, foreignObject").some((element) => cleanInline(element.textContent).length > 0);
+    const shapes = queryAll(node, "path, rect, circle, ellipse, line, polyline, polygon").length;
+    if (!drawsText && !(name && attr(node, "role") === "img" && shapes >= 5)) {
+      return VISUAL_SKIP;
+    }
+    return { title: name || "drawing", kind: "", details: [] };
+  }
+
+  function describeCanvas(node) {
+    const size = (name) => (node.hasAttribute(name) ? Number(attr(node, name)) : 150);
+    // Small canvases are animated icons and avatars, not content.
+    if (attr(node, "aria-hidden") === "true" || size("width") < 100 || size("height") < 100) {
+      return VISUAL_SKIP;
+    }
+    return { title: cleanInline(attr(node, "aria-label") || attr(node, "title")) || "canvas drawing", kind: "", details: [] };
+  }
+
+  function describeFrame(node) {
+    if (node.hasAttribute("hidden") || attr(node, "aria-hidden") === "true" || /display\s*:\s*none/i.test(attr(node, "style"))) {
+      return VISUAL_SKIP;
+    }
+    return { title: cleanInline(attr(node, "title")) || "embedded content", kind: "embedded page", details: [] };
+  }
+
+  function renderVisual(visual, state) {
+    state.renderStats.visuals = (state.renderStats.visuals || 0) + 1;
+    const label = `[Visual: ${escapeLinkLabel(visual.title || "untitled")}${visual.kind ? ` (${escapeLinkLabel(visual.kind)})` : ""}]`;
+    const details = visual.details
+      .map((detail) => {
+        if (detail.math) {
+          const katex = queryOne(detail.node, ".katex") || detail.node;
+          const math = readMath(katex, state);
+          const tex = (math && math.tex) || normalizeTex(attr(detail.node, "aria-label"));
+          return tex ? formatMath(tex, true).trim() : "";
+        }
+        return cleanMessageMarkdown(nodeToMarkdown(detail.node, state)).trim();
+      })
+      .filter(Boolean);
+    return `\n${[label, ...details].join("\n\n")}\n\n`;
+  }
+
+  // "CIRCLE_AREA" -> "Circle area".
+  function humanizeIdentifier(value) {
+    const words = cleanInline(String(value || "").replace(/[_-]+/g, " ")).toLowerCase();
+    return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
+  }
+
   // Whitespace-only text between blocks (or at the edges of a block) is
   // insignificant in HTML layout; between inline siblings it is a real space.
   function isInterBlockWhitespace(textNode) {
@@ -1196,10 +1371,21 @@
     return { fallbackText, display };
   }
 
+  // Class names that can mark math. Tailwind variant tokens such as
+  // "[&_.katex]:text-[1em]" mention a math class without being one (ChatGPT puts
+  // them on learning-module captions), so they are left out.
+  function mathClassName(node) {
+    return String(node.className || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((token) => !/[[\]:&]/.test(token))
+      .join(" ");
+  }
+
   function isMathCandidate(node) {
     const tag = node.localName || "";
     const type = attr(node, "type").toLowerCase();
-    const className = String(node.className || "").toLowerCase();
+    const className = mathClassName(node);
     if (
       attr(node, "data-latex") ||
       attr(node, "data-tex") ||
@@ -1228,7 +1414,7 @@
     const type = attr(node, "type").toLowerCase();
     // data-math-display: ChatGPT's wrapper around the KaTeX of each equation.
     const displayAttr = firstNonEmpty(attr(node, "data-display"), attr(node, "data-math-display")).toLowerCase();
-    const className = String(node.className || "").toLowerCase();
+    const className = mathClassName(node);
     if (displayAttr === "true" || type.includes("mode=display")) {
       return true;
     }
@@ -2146,7 +2332,10 @@
     // Link destinations are exported but not part of the text (a citation chip
     // can get its final URL after it first renders).
     const links = withRoot("a[href]").map((link) => attr(link, "href")).join("\u0001");
-    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}`;
+    // A visual's frame (and its title, the placeholder's label) can appear after
+    // the reply's text has settled.
+    const frames = withRoot("iframe").map((frame) => attr(frame, "title")).join("\u0001");
+    return `${text.length}:${hashString(text)}:${media.length}:${hashString(media)}:${math.length}:${hashString(math)}:${links.length}:${hashString(links)}:${frames.length}:${hashString(frames)}`;
   }
 
   async function collectVirtualizedConversation(options = {}) {
@@ -2812,12 +3001,13 @@
     return unique;
   }
 
-  // Text, math source, or an image (an image-only segment is still content).
+  // Text, math source, an image, or a visual's frame (an image-only or
+  // visual-only segment is still content).
   function hasSubstantiveContent(node) {
     return (
       cleanInline(node && node.textContent).length > 0 ||
-      matchesSelector(node, "img") ||
-      queryAll(node, "[data-latex], [data-tex], [data-math], annotation[encoding*='tex'], img").length > 0
+      matchesSelector(node, "img, iframe") ||
+      queryAll(node, "[data-latex], [data-tex], [data-math], annotation[encoding*='tex'], img, iframe").length > 0
     );
   }
 

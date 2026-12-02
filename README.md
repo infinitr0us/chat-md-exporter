@@ -26,6 +26,7 @@ A self-contained Manifest V3 extension that exports the current ChatGPT, Claude,
 | Code-fence indentation | `cleanMessageMarkdown` stripped leading whitespace inside code blocks. | Fenced code blocks are protected from the message-level whitespace cleanup; nested list content is indented to the marker width (`1.` → 3 spaces) so it stays inside its item. |
 | Filenames | `slugify` strips all non-ASCII → `chat--<timestamp>.md` for CJK titles. | `sanitizeFilenameSegment` keeps Unicode letters/digits and strips everything Chrome's download API rejects (OS-reserved chars, control/format characters such as emoji ZWJ, leading/trailing `~`/`.`, Windows device names); a name Chrome still rejects falls back to `chat-export-<timestamp>.md`. Filename template (`{site}-{title}-{timestamp}.md`) is user-configurable. |
 | Images & attachments | Dropped silently. | Rendered as `![alt](src)` (or `[image: alt]` when `src` is missing). Gemini generated-file cards keep their filename as a `[Generated file: name]` placeholder; Claude file uploads and artifacts become `[Attachment: name]` / `[Artifact: title (type)]`. Session-local `blob:` images become `[image: alt]`. |
+| Inline visuals | Dropped silently, or their labels and axis ticks leaked into the text. | Charts, diagrams and small apps drawn inside a reply (Claude's inline visuals and connector apps, ChatGPT's charts and learning modules, Gemini's Canvas apps, and any other drawing, canvas or embedded frame) become `[Visual: title (kind)]` placeholders, and the export warns that Markdown cannot hold them. ChatGPT charts keep their subtitle and footnote; learning modules keep their formula and captions. Icons and their hidden titles stay out of the text. |
 | Tests | Only synthetic fixtures, custom DOM harness. | Real jsdom for every test; integration tests load the sanitized per-site samples in `tests/fixtures/`. |
 | Options | None. | `chrome.storage.sync`-backed options page (settings roam across signed-in Chrome profiles): include-thinking toggle, optional bold round and role labels (off by default), filename template with live preview, Save As toggle. |
 
@@ -97,19 +98,24 @@ chat-md-exporter-v2/
     ├── options-defaults.test.js
     ├── rendering.test.js         # Markdown fidelity regressions
     ├── layouts-2026-10.test.js   # ChatGPT and Claude layouts of 2026-10
+    ├── visuals-2026-12.test.js   # inline charts, diagrams and apps (placeholders)
     └── fixtures/                 # synthetic per-site DOMs for the integration tests
         ├── chatgpt-sample.html
         ├── chatgpt-2026-10-sample.html
+        ├── chatgpt-visuals-2026-12-sample.html
         ├── claude-sample.html
         ├── claude-2026-10-sample.html
+        ├── claude-visuals-2026-12-sample.html
         ├── deepseek-sample.html
         ├── gemini-sample.html
+        ├── gemini-visuals-2026-12-sample.html
         └── kimi-sample.html
 ```
 
 The integration tests run against small synthetic fixtures (invented demo content in
 realistic per-site DOMs) for ChatGPT, Claude, Kimi, DeepSeek, and Gemini; ChatGPT and Claude
-each have a second fixture in the layout they switched to in October 2026. To exercise the
+each have a second fixture in the layout they switched to in October 2026, and ChatGPT,
+Claude and Gemini each have a fixture with the inline visuals they draw since 2026. To exercise the
 extractor against a real Claude transcript locally, save one (any `.html` name) into
 `_examples/claude/` — that directory is git-ignored and the corresponding test skips
 automatically when no capture is present.
