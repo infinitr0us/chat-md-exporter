@@ -1,14 +1,15 @@
 # Contributing
 
 Thanks for your interest in improving Chat Markdown Exporter! This is a small,
-**no-build** Manifest V3 extension — the files you edit are the files that ship, so
+**no-build** Manifest V3 extension: the files you edit are the files that ship, so
 there's very little ceremony.
 
 ## Prerequisites
 
 - **Node.js 20+** (CI runs 20.x and 22.x)
 - **Chrome 116+** for loading and manually testing the extension
-- No runtime dependencies — the only dev dependency is `jsdom`, used by the tests.
+- No runtime dependencies; the dev dependencies are `jsdom` for the tests and the pinned
+  markdown-it and Temml builds that `npm run vendor` copies into `vendor/`.
 
 ## Getting started
 
@@ -26,7 +27,7 @@ Load the extension to try it live:
 
 ## Tests and checks
 
-Please run both before opening a pull request — CI runs the same commands:
+Please run both before opening a pull request; CI runs the same commands:
 
 ```bash
 npm test       # full suite via jsdom (node --test)
@@ -43,8 +44,9 @@ exercise the extractor against realistic per-site DOMs in `tests/fixtures/`
 ## ⚠️ Never commit real conversation data
 
 The bundled fixtures are **synthetic**. Do not replace them with saved copies of your
-own ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations — that content would be published in the repo and
-its git history.
+own ChatGPT, Claude, Kimi, DeepSeek, or Gemini conversations. That content would be published in the repo and
+its git history. The same holds for a site's conversation data (the JSON the export reads for
+artifacts and files): write synthetic data in its shape instead.
 
 To test against a **real** Claude transcript locally, save it (any `.html` name) into
 `_examples/claude/`. The `_examples/` directory is git-ignored, and the corresponding
@@ -86,4 +88,4 @@ server first sent it, before the conversation loaded, so it contains no messages
 
 Open an issue with the site (ChatGPT, Claude, Kimi, DeepSeek, or Gemini), Chrome version, and steps to reproduce.
 For extraction problems, describe the conversation shape (long/virtualized, code blocks,
-math, images, thinking blocks) — **without** pasting private conversation content.
+math, images, thinking blocks, artifacts), **without** pasting private conversation content.

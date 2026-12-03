@@ -35,9 +35,9 @@
     } else if (phase === "images") {
       setStatus("Saving the images in the file. Keep this tab in view.");
     } else if (phase === "finalize") {
-      setStatus(`Finalizing — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
+      setStatus(`Finalizing: captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
     } else {
-      setStatus(`Scanning conversation — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"} (pass ${passes}).`);
+      setStatus(`Scanning the conversation: captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"} (pass ${passes}).`);
     }
   };
   chrome.runtime.onMessage.addListener(progressListener);
