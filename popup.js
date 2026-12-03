@@ -68,7 +68,16 @@
       // (or the Save As dialog taking focus) cannot abort it mid-scan.
       let response;
       try {
-        response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id, format: entry.format });
+        // The page the popup was opened on: the export stops if the tab shows
+        // another conversation by the time it starts.
+        let page = "";
+        try {
+          const address = new URL(tab.url);
+          page = `${address.origin}${address.pathname}`;
+        } catch (_error) {
+          page = "";
+        }
+        response = await chrome.runtime.sendMessage({ kind: "start-export", tabId: tab.id, format: entry.format, page });
       } catch (error) {
         const text = String(error && error.message);
         // The worker stopped while the export was under way.

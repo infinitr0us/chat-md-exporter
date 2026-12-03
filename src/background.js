@@ -37,13 +37,13 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 15;
+const EXPECTED_CORE_VERSION = 18;
 // Must match HTML_EXPORT_VERSION in src/html-export.js (checked the same way).
-const EXPECTED_HTML_EXPORT_VERSION = 4;
+const EXPECTED_HTML_EXPORT_VERSION = 7;
 // Must match REPLAY_VERSION in src/visual-replay.js (checked the same way).
-const EXPECTED_REPLAY_VERSION = 3;
+const EXPECTED_REPLAY_VERSION = 4;
 // Must match SITE_CONTENT_VERSION in src/site-content.js (checked the same way).
-const EXPECTED_SITE_CONTENT_VERSION = 1;
+const EXPECTED_SITE_CONTENT_VERSION = 3;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
@@ -130,7 +130,7 @@ chrome.downloads.onErased.addListener((downloadId) => {
   cleanupDownload(downloadId).catch(() => {});
 });
 
-async function handleStartExport({ tabId, format: requestedFormat }) {
+async function handleStartExport({ tabId, format: requestedFormat, page }) {
   if (typeof tabId !== "number") {
     throw new Error("No target tab was provided.");
   }
@@ -150,10 +150,14 @@ async function handleStartExport({ tabId, format: requestedFormat }) {
     await ensureScriptsInjected(tabId, format);
     await copyPageMathSources(tabId);
 
+    // The page's own explanation of a failure comes back as data: Chrome may
+    // return no result at all for a rejected promise.
     [execution] = await chrome.scripting.executeScript({
       target: { tabId },
-      func: (exportFormat) => window.ChatMarkdownExporterContent.exportCurrentConversation({ format: exportFormat }),
-      args: [format],
+      func: (exportFormat, expectedPage) => Promise.resolve()
+        .then(() => window.ChatMarkdownExporterContent.exportCurrentConversation({ format: exportFormat, expectedPage }))
+        .catch((error) => ({ failure: String((error && error.message) || error || "The export failed.") })),
+      args: [format, typeof page === "string" ? page : ""],
     });
   } finally {
     activeExports.delete(tabId);
@@ -163,6 +167,9 @@ async function handleStartExport({ tabId, format: requestedFormat }) {
   }
 
   const result = execution && execution.result;
+  if (result && typeof result.failure === "string") {
+    throw new Error(result.failure);
+  }
   if (!result || !result.content || !result.filename) {
     throw new Error("The page did not return an export result.");
   }
@@ -231,9 +238,17 @@ async function pictureNow(message, sender) {
   if (!rect || !viewport || !(viewport.width > 0) || !(rect.width > 0) || !(rect.height > 0)) {
     return { ok: false, reason: "no area to picture" };
   }
+  // The page the content script asked for: a request that waited in the
+  // queue while the tab opened another conversation must not picture that
+  // one. Without the tab's address (no access to it any more) there is no
+  // picture either.
+  const page = message && typeof message.page === "string" ? message.page : "";
+  if (!page) {
+    return { ok: false, reason: "no page to picture" };
+  }
   const inView = async () => {
     const current = await chrome.tabs.get(tab.id);
-    return current && current.active && htmlExportRunning() ? current : null;
+    return current && current.active && htmlExportRunning() && pageOf(current.url) === page ? current : null;
   };
   if (!(await inView())) {
     return { ok: false, reason: "the tab is not in view" };
@@ -256,6 +271,17 @@ async function pictureNow(message, sender) {
     return { ok: false, reason: "the tab changed while it was pictured" };
   }
   return { ok: true, dataUrl: await cropPicture(shot, rect, viewport) };
+}
+
+// A page's address without its query and fragment, as the content script
+// gives it (location.origin + location.pathname).
+function pageOf(url) {
+  try {
+    const parsed = new URL(String(url || ""));
+    return parsed.origin + parsed.pathname;
+  } catch (_error) {
+    return "";
+  }
 }
 
 // The screenshot is in device pixels; its width over the viewport's CSS width

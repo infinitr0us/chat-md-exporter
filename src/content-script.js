@@ -2,7 +2,7 @@
   // Bump CONTENT_VERSION whenever the popup→content-script contract changes
   // (return value, options shape, etc.) so a stale copy left in a previously
   // opened ChatGPT/Claude tab is replaced on the next export.
-  const CONTENT_VERSION = 10;
+  const CONTENT_VERSION = 13;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list
   // reaches the top; the others load everything up front but get a short grace
@@ -87,200 +87,324 @@
         throw new Error("The HTML exporter was not loaded.");
       }
 
-      const options = await loadOptions();
+      // The export belongs to the conversation it started on: opening another
+      // chat in this tab meanwhile would mix the two (Codex reviews 2026-12-02
+      // and 2026-12-03). Its address is taken before anything waits; any
+      // change of path is remembered (navigating away and back does not undo
+      // it), no picture is taken and no data read once it changed, and the
+      // export stops. The popup names the page it was opened on: another
+      // chat opened while the scripts were injected is not exported either.
+      const expectedPage = request && typeof request.expectedPage === "string" ? request.expectedPage : "";
+      if (expectedPage && `${location.origin}${location.pathname}` !== expectedPage) {
+        throw navigatedAwayError();
+      }
+      const startPath = location.pathname;
       const site = core.detectSite(location.href);
       const siteId = site ? site.id : "";
-
-      // The HTML export pictures each visual (chart, diagram, app) as the page
-      // shows it, by visual key; the Markdown export never scrolls to them.
-      // The pictures travel inside the export, so their total is capped below
-      // Chrome's message size limit (and the whole export is checked below).
-      // Each key is charged for its latest picture only.
-      const budget = { charges: new Map(), overflow: new Set() };
-      // The export belongs to the conversation it started on: opening another
-      // chat in this tab meanwhile would mix the two (Codex final review
-      // 2026-12-02). No picture is taken once the address changed, and the
-      // export stops below.
-      const startPath = location.pathname;
-      const sameConversation = () => location.pathname === startPath;
-      const captureVisual = format === "html" && typeof core.visualPictureElement === "function"
-        ? (element, key) => (sameConversation() ? pictureVisual(core, element, key, budget) : Promise.resolve(null))
-        : undefined;
-
-      // collectVirtualizedConversation restores the scroll position itself,
-      // including when capture fails midway. The pass budget scales with the
-      // conversation's height, so no fixed maxPasses is passed.
-      const collected = await core.collectVirtualizedConversation({
-        document,
-        window,
-        delayMs: 220,
-        stableSteps: 2,
-        topSettleMs: TOP_SETTLE_MS[siteId] != null ? TOP_SETTLE_MS[siteId] : DEFAULT_TOP_SETTLE_MS,
-        restorePosition: true,
-        captureVisual,
-        // Visuals the export leaves out (a thinking panel) are not pictured.
-        includeThinking: options.includeThinking,
-        onProgress: sendProgress,
-      });
-      if (!sameConversation()) {
-        throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
-      }
-
-      // What the cards stand for (artifacts, generated files) and the places of
-      // a map, from the site's own conversation data: both formats.
-      const supplements = await gatherSupplements({ siteId, format, snapshots: collected.snapshots, sameConversation });
-      if (!sameConversation()) {
-        throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
-      }
-
-      // Timestamp after the scan so the filename/metadata reflect when the
-      // export actually completed, not when the (possibly long) scroll began.
-      const exportedAt = new Date();
-
-      const conversation = core.extractConversation(document, {
-        title: document.title,
-        url: location.href,
-        snapshots: collected.snapshots,
-        captureStats: collected.stats,
-        includeThinking: options.includeThinking,
-        boldTurnLabels: options.boldTurnLabels,
-        target: format,
-        ...(supplements ? { supplements } : {}),
-      });
-      let content;
-      let warnings = conversation.warnings;
-      if (format === "html") {
-        const pictures = { ...(collected.pictures || {}) };
-        // Interactive versions (by visual key), after the pictures: reading a
-        // Gemini app's code switches its view, which must not be pictured.
-        let replays = {};
-        const replayWarnings = [];
-        if (options.interactiveVisuals !== false && window.ChatMarkdownExporterReplay) {
-          sendProgress({ phase: "replays" });
-          const gathered = await gatherReplays({
-            core,
-            conversation,
-            siteId,
-            pictures,
-            embed: options.embedVisualLibraries === true,
-            sameConversation,
-          });
-          replays = gathered.replays;
-          replayWarnings.push(...gathered.warnings);
-          if (!sameConversation()) {
-            throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
-          }
+      const conversationId = conversationIdFromPath(siteId, startPath);
+      let navigatedAway = false;
+      const sameConversation = () => {
+        if (location.pathname !== startPath) {
+          navigatedAway = true;
         }
-        // The conversation's images, stored in the file so that they still
-        // show later and offline (a blob: image only lives as long as the page).
-        sendProgress({ phase: "images" });
-        const gatheredImages = await gatherImages(core, (conversation.htmlTokens && conversation.htmlTokens.images) || [], sameConversation);
-        const images = gatheredImages.images;
-        replayWarnings.push(...gatheredImages.warnings);
+        return !navigatedAway;
+      };
+      const stopWatching = watchNavigation(sameConversation);
+      try {
+        const options = await loadOptions();
+
+        // The HTML export pictures each visual (chart, diagram, app) as the page
+        // shows it, by visual key; the Markdown export never scrolls to them.
+        // The pictures travel inside the export, so their total is capped below
+        // Chrome's message size limit (and the whole export is checked below).
+        // Each key is charged for its latest picture only.
+        const budget = { charges: new Map(), overflow: new Set() };
         if (!sameConversation()) {
-          throw new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
+          throw navigatedAwayError();
         }
-        const sizeWarnings = [];
-        const render = () => {
-          const extra = [...replayWarnings, ...sizeWarnings];
-          return htmlExport.serializeHtml(
-            extra.length > 0 ? { ...conversation, warnings: [...conversation.warnings, ...extra] } : conversation,
-            {
-              exportedAt: exportedAt.toISOString(),
-              generator: `Chat Markdown Exporter ${extensionVersion()}`.trim(),
-              visualImages: pictures,
-              visualReplays: replays,
-              images,
-            },
-          );
-        };
-        let rendered = render();
-        // The export travels to the worker and on to the download in single
-        // messages: leave out the largest pictures, images and interactive
-        // versions until it fits.
-        const tooLarge = new Set();
-        const replaysLeftOut = new Set();
-        const imagesLeftOut = new Set();
-        const sizeOf = (item) => (item.kind === "picture" ? pictures[item.key].dataUrl.length
-          : item.kind === "image" ? images[item.key].dataUrl.length : replays[item.key].poster.length);
-        for (let round = 0; round < 4; round += 1) {
-          const excess = byteLength(rendered.html) - MAX_EXPORT_BYTES;
-          if (excess <= 0) {
-            break;
+        const captureVisual = format === "html" && typeof core.visualPictureElement === "function"
+          ? (element, key) => (sameConversation() ? pictureVisual(core, element, key, budget, sameConversation) : Promise.resolve(null))
+          : undefined;
+
+        // collectVirtualizedConversation restores the scroll position itself,
+        // including when capture fails midway. The pass budget scales with the
+        // conversation's height, so no fixed maxPasses is passed.
+        let collected;
+        try {
+          collected = await core.collectVirtualizedConversation({
+            document,
+            window,
+            delayMs: 220,
+            stableSteps: 2,
+            topSettleMs: TOP_SETTLE_MS[siteId] != null ? TOP_SETTLE_MS[siteId] : DEFAULT_TOP_SETTLE_MS,
+            restorePosition: true,
+            captureVisual,
+            // Visuals the export leaves out (a thinking panel) are not pictured.
+            includeThinking: options.includeThinking,
+            onProgress: sendProgress,
+            // Another conversation opened: the scan stops where it is.
+            shouldStop: () => !sameConversation(),
+          });
+        } catch (error) {
+          if (!sameConversation()) {
+            throw navigatedAwayError();
           }
-          const largest = [
+          throw error;
+        }
+        if (!sameConversation()) {
+          throw navigatedAwayError();
+        }
+
+        // What the cards stand for (artifacts, generated files) and the places of
+        // a map, from the site's own conversation data: both formats.
+        const supplements = await gatherSupplements({
+          core,
+          siteId,
+          format,
+          snapshots: collected.snapshots,
+          sameConversation,
+          conversationId,
+        });
+        if (!sameConversation()) {
+          throw navigatedAwayError();
+        }
+
+        // Timestamp after the scan so the filename/metadata reflect when the
+        // export actually completed, not when the (possibly long) scroll began.
+        const exportedAt = new Date();
+
+        const conversation = core.extractConversation(document, {
+          title: document.title,
+          url: location.href,
+          snapshots: collected.snapshots,
+          captureStats: collected.stats,
+          includeThinking: options.includeThinking,
+          boldTurnLabels: options.boldTurnLabels,
+          target: format,
+          ...(supplements ? { supplements } : {}),
+        });
+        let content;
+        let warnings = conversation.warnings;
+        if (format === "html") {
+          const pictures = { ...(collected.pictures || {}) };
+          // Interactive versions (by visual key), after the pictures: reading a
+          // Gemini app's code switches its view, which must not be pictured.
+          let replays = {};
+          const replayWarnings = [];
+          if (options.interactiveVisuals !== false && window.ChatMarkdownExporterReplay) {
+            sendProgress({ phase: "replays" });
+            const gathered = await gatherReplays({
+              core,
+              conversation,
+              siteId,
+              pictures,
+              embed: options.embedVisualLibraries === true,
+              sameConversation,
+              conversationId,
+            });
+            replays = gathered.replays;
+            replayWarnings.push(...gathered.warnings);
+            if (!sameConversation()) {
+              throw navigatedAwayError();
+            }
+          }
+          // The conversation's images, stored in the file so that they still
+          // show later and offline (a blob: image only lives as long as the page).
+          sendProgress({ phase: "images" });
+          const gatheredImages = await gatherImages(core, (conversation.htmlTokens && conversation.htmlTokens.images) || [], sameConversation);
+          const images = gatheredImages.images;
+          replayWarnings.push(...gatheredImages.warnings);
+          if (!sameConversation()) {
+            throw navigatedAwayError();
+          }
+          // The export travels to the worker and on to the download in single
+          // messages, so it has to fit Chrome's size limit. Every render
+          // carries the warnings about what was left out, so the size measured
+          // is the size of the page that is saved.
+          let omitContentDownloads = false;
+          let omitContentText = false;
+          let downloadsLeftOut = 0;
+          let textsLeftOut = 0;
+          const tooLarge = new Set();
+          const replaysLeftOut = new Set();
+          const webImagesLeftOut = new Set();
+          const blobImagesLeftOut = new Set();
+          const sizeNotes = () => {
+            const notes = [];
+            if (webImagesLeftOut.size > 0) {
+              const one = webImagesLeftOut.size === 1;
+              notes.push(`${webImagesLeftOut.size} image${one ? " was" : "s were"} not stored in the file to keep the export within Chrome's size limit; ${one ? "it loads" : "they load"} from the web when the page is opened, where ${one ? "it is" : "they are"} still available.`);
+            }
+            if (blobImagesLeftOut.size > 0) {
+              notes.push(blobImagesLeftOut.size === 1
+                ? "1 image that only existed in the open page (an upload or a generated image) was left out to keep the export within Chrome's size limit; it is shown by its description."
+                : `${blobImagesLeftOut.size} images that only existed in the open page (uploads or generated images) were left out to keep the export within Chrome's size limit; they are shown by their descriptions.`);
+            }
+            const picturesLeftOut = new Set([...budget.overflow, ...tooLarge].filter((key) => !pictures[key]));
+            if (picturesLeftOut.size > 0) {
+              const one = picturesLeftOut.size === 1;
+              notes.push(`${picturesLeftOut.size} picture${one ? " was" : "s were"} left out to keep the export within Chrome's size limit; ${one ? "its visual is" : "their visuals are"} shown as labelled boxes.`);
+            }
+            if (replaysLeftOut.size > 0) {
+              notes.push(`${replaysLeftOut.size} interactive version${replaysLeftOut.size === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit.`);
+            }
+            if (downloadsLeftOut > 0) {
+              notes.push(downloadsLeftOut === 1
+                ? "The downloadable copy of 1 file was left out to keep the export within Chrome's size limit."
+                : `The downloadable copies of ${downloadsLeftOut} files were left out to keep the export within Chrome's size limit.`);
+            }
+            if (textsLeftOut > 0) {
+              notes.push(textsLeftOut === 1
+                ? "The content of 1 artifact or file was left out to keep the export within Chrome's size limit."
+                : `The content of ${textsLeftOut} artifacts or files was left out to keep the export within Chrome's size limit.`);
+            }
+            return notes;
+          };
+          const render = () => {
+            const extra = [...replayWarnings, ...sizeNotes()];
+            return htmlExport.serializeHtml(
+              extra.length > 0 ? { ...conversation, warnings: [...conversation.warnings, ...extra] } : conversation,
+              {
+                exportedAt: exportedAt.toISOString(),
+                generator: `Chat Markdown Exporter ${extensionVersion()}`.trim(),
+                visualImages: pictures,
+                visualReplays: replays,
+                images,
+                ...(omitContentDownloads ? { omitContentDownloads: true } : {}),
+                ...(omitContentText ? { omitContentText: true } : {}),
+              },
+            );
+          };
+          // The size that counts is the export's size in the message that
+          // carries it (JSON, where quotes and backslashes take two bytes).
+          const exportSize = (result) => byteLength(JSON.stringify(result.html));
+          const tooBig = (result) => exportSize(result) > MAX_EXPORT_BYTES;
+          let rendered = render();
+          // First the largest pictures, images and interactive versions, until
+          // it fits, keeping page-only (blob:) images for last: a web image
+          // still loads from its address when the page is opened.
+          const sizeOf = (item) => (item.kind === "picture" ? pictures[item.key].dataUrl.length
+            : item.kind === "image" ? images[item.key].dataUrl.length : replays[item.key].poster.length);
+          const isBlobImage = (item) => item.kind === "image" && /^blob:/i.test(item.key);
+          const media = () => [
             ...Object.keys(pictures).map((key) => ({ key, kind: "picture" })),
             ...Object.keys(images).map((key) => ({ key, kind: "image" })),
             ...Object.keys(replays).map((key) => ({ key, kind: "replay" })),
-          ].sort((a, b) => sizeOf(b) - sizeOf(a));
-          if (largest.length === 0) {
-            break;
-          }
-          let freed = 0;
-          for (const item of largest) {
-            freed += sizeOf(item);
+          ].sort((a, b) => Number(isBlobImage(a)) - Number(isBlobImage(b)) || sizeOf(b) - sizeOf(a));
+          const leaveOut = (item) => {
             if (item.kind === "picture") {
               tooLarge.add(item.key);
               delete pictures[item.key];
             } else if (item.kind === "image") {
-              imagesLeftOut.add(item.key);
+              if (isBlobImage(item)) {
+                blobImagesLeftOut.add(item.key);
+              } else {
+                webImagesLeftOut.add(item.key);
+              }
               delete images[item.key];
             } else {
               replaysLeftOut.add(item.key);
               delete replays[item.key];
             }
-            if (freed > excess) {
+          };
+          for (let round = 0; round < 8; round += 1) {
+            const excess = exportSize(rendered) - MAX_EXPORT_BYTES;
+            const largest = media();
+            if (excess <= 0 || largest.length === 0) {
               break;
             }
+            let freed = 0;
+            for (const item of largest) {
+              freed += sizeOf(item);
+              leaveOut(item);
+              if (freed > excess) {
+                break;
+              }
+            }
+            rendered = render();
           }
-          rendered = render();
+          // Leaving out one item at a time may free little (a web image whose
+          // address is as long as its stored copy): before any card content,
+          // the rest of them go at once.
+          if (tooBig(rendered) && media().length > 0) {
+            media().forEach(leaveOut);
+            rendered = render();
+          }
+          // Then the cards' download copies, and then their content, but only
+          // when the export has some (the counts come from the render itself).
+          if (tooBig(rendered) && rendered.stats && rendered.stats.contentDownloads > 0) {
+            downloadsLeftOut = rendered.stats.contentDownloads;
+            omitContentDownloads = true;
+            rendered = render();
+          }
+          if (tooBig(rendered) && rendered.stats && rendered.stats.contentTexts > 0) {
+            textsLeftOut = rendered.stats.contentTexts;
+            omitContentText = true;
+            rendered = render();
+          }
+          if (tooBig(rendered)) {
+            const megabytes = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+            throw new Error(`The conversation is too large to export as one HTML file (${megabytes(exportSize(rendered))}; Chrome's limit for the export is ${megabytes(MAX_EXPORT_BYTES)}), even without its pictures, images, interactive versions and the content of its artifacts and files. Export it as Markdown instead.`);
+          }
+          content = rendered.html;
+          warnings = rendered.warnings;
+        } else {
+          content = core.serializeMarkdown(conversation, {
+            exportedAt: exportedAt.toISOString(),
+          });
         }
-        if (imagesLeftOut.size > 0) {
-          sizeWarnings.push(
-            `${imagesLeftOut.size} image${imagesLeftOut.size === 1 ? " was" : "s were"} not stored in the file to keep the export within Chrome's size limit; ${imagesLeftOut.size === 1 ? "it loads" : "they load"} from the web when the page is opened, where ${imagesLeftOut.size === 1 ? "it is" : "they are"} still available.`,
-          );
-        }
-        // Said in the saved page too, so it is rendered once more with it.
-        const leftOut = new Set([...budget.overflow, ...tooLarge].filter((key) => !pictures[key]));
-        if (leftOut.size > 0) {
-          sizeWarnings.push(
-            `${leftOut.size} picture${leftOut.size === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit; ${leftOut.size === 1 ? "its visual is" : "their visuals are"} shown as labelled boxes.`,
-          );
-        }
-        if (replaysLeftOut.size > 0) {
-          sizeWarnings.push(
-            `${replaysLeftOut.size} interactive version${replaysLeftOut.size === 1 ? " was" : "s were"} left out to keep the export within Chrome's size limit.`,
-          );
-        }
-        if (sizeWarnings.length > 0) {
-          rendered = render();
-        }
-        content = rendered.html;
-        warnings = rendered.warnings;
-      } else {
-        content = core.serializeMarkdown(conversation, {
-          exportedAt: exportedAt.toISOString(),
-        });
-      }
-      const filename = core.createFilename(
-        conversation.title,
-        conversation.site.id,
-        exportedAt,
-        options.filenameTemplate,
-        format,
-      );
+        const filename = core.createFilename(
+          conversation.title,
+          conversation.site.id,
+          exportedAt,
+          options.filenameTemplate,
+          format,
+        );
 
-      return {
-        filename,
-        format,
-        content,
-        messageCount: conversation.messages.length,
-        warnings,
-        stats: collected.stats,
-        saveAs: options.saveAs,
-      };
+        return {
+          filename,
+          format,
+          content,
+          messageCount: conversation.messages.length,
+          warnings,
+          stats: collected.stats,
+          saveAs: options.saveAs,
+        };
+      } finally {
+        stopWatching();
+      }
     },
   };
+
+  function navigatedAwayError() {
+    return new Error("Another conversation was opened in this tab during the export, so nothing was saved. Export again and stay on the conversation until it finishes.");
+  }
+
+  // A site opens another conversation with history.pushState, which fires no
+  // event in a content script; the Navigation API's currententrychange does
+  // where Chrome has it, and a short poll covers the rest, so that a quick
+  // switch to another chat and back is noticed too.
+  const NAVIGATION_POLL_MS = 100;
+
+  function watchNavigation(check) {
+    const onChange = () => {
+      check();
+    };
+    window.addEventListener("popstate", onChange);
+    const navigation = window.navigation;
+    const listens = Boolean(navigation && typeof navigation.addEventListener === "function");
+    if (listens) {
+      navigation.addEventListener("currententrychange", onChange);
+    }
+    const timer = setInterval(onChange, NAVIGATION_POLL_MS);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("popstate", onChange);
+      if (listens) {
+        navigation.removeEventListener("currententrychange", onChange);
+      }
+    };
+  }
 
   function sendProgress(info) {
     try {
@@ -322,7 +446,7 @@
   // editor (Gemini), as a document src/html-export.js runs in a sandboxed frame
   // (see src/visual-replay.js). Best effort, and bounded in time: a visual
   // without one keeps its picture, and the export says how many have none.
-  async function gatherReplays({ core, conversation, siteId, pictures, embed, sameConversation }) {
+  async function gatherReplays({ core, conversation, siteId, pictures, embed, sameConversation, conversationId }) {
     const replayApi = window.ChatMarkdownExporterReplay;
     const result = { replays: {}, warnings: [] };
     const entries = ((conversation.htmlTokens && conversation.htmlTokens.items) || [])
@@ -349,7 +473,8 @@
     const documents = new Map();
     const notes = new Map();
     for (const page of pages) {
-      const doc = replayApi.geminiDocument(page.text, "html");
+      // (The copy that runs, else, when it is too large, the page as written.)
+      const doc = (page.runText && replayApi.geminiDocument(page.runText, "html")) || replayApi.geminiDocument(page.text, "html");
       if (doc) {
         documents.set(page.key, doc);
         notes.set(page.key, PAGE_NOTE);
@@ -359,7 +484,8 @@
       if (candidates.length === 0) {
         // Only pages to run.
       } else if (siteId === "claude") {
-        const data = await readClaudeConversation(deadline);
+        const data = await readClaudeConversation(deadline, conversationId, sameConversation);
+        if (!sameConversation()) return result;
         const widgets = data ? replayApi.claudeWidgets(data) : [];
         for (const [key, widget] of replayApi.matchSources(candidates, widgets)) {
           const doc = widget.code ? replayApi.claudeDocument(widget.code) : null;
@@ -370,7 +496,8 @@
         // id), so a regenerated answer's chart never stands in for the one
         // pictured. Without an id, only a conversation that never branched
         // can be matched along its one branch.
-        const data = await readChatGptConversation(deadline);
+        const data = await readChatGptConversation(deadline, "", conversationId, sameConversation);
+        if (!sameConversation()) return result;
         if (data) {
           const byMessage = replayApi.chatGptChartsByMessage(data);
           const pairs = [];
@@ -397,7 +524,9 @@
           }
         }
       } else if (siteId === "gemini") {
-        for (const [key, file] of await readGeminiCanvases(core, candidates, { inTime, sameConversation, deadline })) {
+        const canvases = await readGeminiCanvases(core, candidates, { inTime, sameConversation, deadline });
+        if (!sameConversation()) return result;
+        for (const [key, file] of canvases) {
           const doc = replayApi.geminiDocument(file.code, file.language);
           if (doc) documents.set(key, doc);
         }
@@ -410,7 +539,8 @@
     let replayBudget = REPLAY_BUDGET_CHARS;
     let cachedChars = 0;
     let notEmbedded = 0;
-    let overBudget = 0;
+    let overBudgetVisuals = 0;
+    let overBudgetPages = 0;
     const fetched = new Map();
     const libraryFetches = new Set();
     const fontFetches = new Set();
@@ -434,6 +564,7 @@
     // the poster's own few hundred characters.
     const posterSize = (doc) => Math.ceil(utf8Length(doc) / 3) * 4 + 2048;
     for (const [key, original] of documents) {
+      if (!sameConversation()) return result;
       let doc = original;
       let embedded = false;
       let unsaved = [];
@@ -441,6 +572,7 @@
         const libraries = replayApi.libraryTags(doc).length;
         if (embedBudget > 0 && libraries > 0 && inTime()) {
           const saved = await replayApi.embedLibraries(doc, fetchResource, { maxBytes: Math.min(EMBED_DOCUMENT_CHARS, embedBudget) });
+          if (!sameConversation()) return result;
           // The copy with its libraries, if it fits; else the one that loads
           // them from the web, which may.
           if (saved.embedded > 0 && posterSize(saved.html) <= replayBudget) {
@@ -458,7 +590,11 @@
         notEmbedded += unsaved.length;
       }
       if (posterSize(doc) > replayBudget) {
-        overBudget += 1;
+        if (notes.has(key)) {
+          overBudgetPages += 1;
+        } else {
+          overBudgetVisuals += 1;
+        }
         continue;
       }
       const poster = replayApi.posterDocument(doc);
@@ -487,8 +623,9 @@
       };
     }
 
+    const overBudget = overBudgetVisuals + overBudgetPages;
     const replayedVisuals = Object.keys(result.replays).filter((key) => !notes.has(key)).length;
-    const missing = candidates.length - replayedVisuals - overBudget;
+    const missing = candidates.length - replayedVisuals - overBudgetVisuals;
     if (missing > 0) {
       result.warnings.push(missing === 1
         ? "1 visual has no interactive version: its code could not be read from the site or cannot run here."
@@ -511,55 +648,111 @@
   // files (downloaded the way its file cards do) and its map widgets' places.
   // Null when the page shows nothing that needs it; { unavailable: true } when
   // the data could not be read, so the export can say so.
-  async function gatherSupplements({ siteId, format, snapshots, sameConversation }) {
+  async function gatherSupplements({ core, siteId, format, snapshots, sameConversation, conversationId }) {
     const siteContent = window.ChatMarkdownExporterSiteContent;
     if (!siteContent || (siteId !== "claude" && siteId !== "chatgpt")) {
       return null;
     }
     const shows = (selector) => document.querySelector(selector) ||
       (snapshots || []).some((snapshot) => snapshot && snapshot.clone && snapshot.clone.querySelector && snapshot.clone.querySelector(selector));
+    const hasCards = () => {
+      if (core && typeof core.hasContentCards === "function") {
+        return Boolean(
+          core.hasContentCards(document, siteId) ||
+          (snapshots || []).some((snapshot) => snapshot && snapshot.clone && core.hasContentCards(snapshot.clone, siteId)),
+        );
+      }
+      if (siteId === "claude") {
+        return Boolean(shows("[data-testid='file-card-block'], [data-file-row-card]"));
+      }
+      return true;
+    };
+    if (!hasCards()) {
+      return null;
+    }
     const deadline = Date.now() + CONTENT_DEADLINE_MS;
     try {
       if (siteId === "claude") {
-        if (!shows("[data-testid='file-card-block'], [data-file-row-card]")) return null;
         sendProgress({ phase: "content" });
-        const data = await readClaudeConversation(deadline);
+        const data = await readClaudeConversation(deadline, conversationId, sameConversation);
         if (!data || !sameConversation()) return { unavailable: true };
         return { claude: siteContent.claudeVersions(data) };
       }
-      // ChatGPT: a file card has no hook of its own (the core recognizes it by
-      // its shape), so its conversation is read whenever a reply links a file
-      // the sandbox made, which only the data tells; one request.
       sendProgress({ phase: "content" });
+      if (!conversationId) return { unavailable: true };
       const session = await chatGptToken(deadline);
-      const data = session ? await readChatGptConversation(deadline, session) : null;
+      if (!sameConversation()) return { unavailable: true };
+      const data = session ? await readChatGptConversation(deadline, session, conversationId, sameConversation) : null;
       if (!data || !sameConversation()) return { unavailable: true };
       const result = { chatgptMaps: siteContent.chatGptMaps(data), chatgptFiles: [] };
-      const conversationId = (new RegExp(`/c/(${UUID})`, "i").exec(location.pathname) || [])[1];
       let budget = FILE_BUDGET_CHARS;
       for (const file of siteContent.chatGptSandboxFiles(data).slice(0, MAX_FILES)) {
-        if (Date.now() >= deadline || !sameConversation()) break;
+        if (!sameConversation()) return { unavailable: true };
         const entry = { messageId: file.messageId, name: file.name, language: siteContent.fileLanguage(file.name, ""), text: null, binary: false, size: 0 };
         result.chatgptFiles.push(entry);
+        if (Date.now() >= deadline) {
+          entry.failed = true;
+          continue;
+        }
         const link = await fetchJson(
           `/backend-api/conversation/${conversationId}/interpreter/download?message_id=${encodeURIComponent(file.messageId)}&sandbox_path=${encodeURIComponent(file.path)}`,
           { headers: { Authorization: `Bearer ${session}` } },
           deadline,
         );
-        const address = link && typeof link.download_url === "string" ? link.download_url : "";
-        if (!address || !/^(?:https:\/\/chatgpt\.com\/|\/)/i.test(address)) continue;
+        if (!sameConversation()) return { unavailable: true };
+        const rawAddress = link && typeof link.download_url === "string" ? link.download_url : "";
+        const address = sameOriginDownloadUrl(rawAddress);
+        if (!address) {
+          entry.failed = true;
+          continue;
+        }
         const declaredType = link && typeof link.mime_type === "string" ? link.mime_type : "";
         const declaredSize = link && Number.isFinite(link.file_size_bytes) ? link.file_size_bytes : 0;
         entry.size = declaredSize;
         const textual = siteContent.isTextFile(file.name, declaredType);
         entry.binary = !textual;
-        if (declaredSize > MAX_FILE_BYTES || (!textual && format !== "html")) continue;
-        const blob = await fetchBlob(address, deadline, MAX_FILE_BYTES);
-        if (!blob) continue;
+        // A file that is not text has nothing to show in Markdown.
+        if (!textual && format !== "html") continue;
+        if (declaredSize > MAX_FILE_BYTES) {
+          entry.tooLarge = declaredSize;
+          continue;
+        }
+        // Past what is left of the budget for stored files (all files
+        // together): said as such, not as a file too large. Without a declared
+        // type the length is only known once the file is read.
+        if (!textual && format === "html" && declaredSize > 0 && declaredType && dataUrlLength(declaredSize, declaredType) > budget) {
+          entry.overBudget = true;
+          continue;
+        }
+        const fetched = await fetchBlob(address, deadline, MAX_FILE_BYTES);
+        if (!sameConversation()) return { unavailable: true };
+        if (!fetched.blob) {
+          if (fetched.tooLarge > 0) {
+            entry.tooLarge = fetched.tooLarge;
+            if (fetched.atLeast) {
+              // A lower bound; a declared size it contradicts is not kept.
+              entry.tooLargeAtLeast = true;
+              entry.size = 0;
+            } else if (!entry.size) {
+              entry.size = fetched.tooLarge;
+            }
+          } else {
+            entry.failed = true;
+          }
+          continue;
+        }
+        const blob = fetched.blob;
         entry.size = blob.size;
         entry.language = siteContent.fileLanguage(file.name, declaredType || blob.type);
         if (textual) {
-          const text = await blob.text();
+          let text;
+          try {
+            text = await blobToText(blob);
+          } catch (_error) {
+            entry.failed = true;
+            continue;
+          }
+          if (!sameConversation()) return { unavailable: true };
           // A file named like text that holds binary data is not shown.
           if (!/\u0000/.test(text)) {
             entry.text = text;
@@ -567,11 +760,20 @@
           }
           entry.binary = true;
         }
-        if (format === "html" && blob.size * 1.4 <= budget) {
-          const dataUrl = await blobToDataUrl(blob, declaredType || blob.type);
-          if (dataUrl) {
-            entry.dataUrl = dataUrl;
-            budget -= dataUrl.length;
+        if (format === "html") {
+          if (dataUrlLength(blob.size, declaredType || blob.type) > budget) {
+            entry.overBudget = true;
+          } else {
+            const dataUrl = await blobToDataUrl(blob, declaredType || blob.type);
+            if (!sameConversation()) return { unavailable: true };
+            if (dataUrl && dataUrl.length <= budget) {
+              entry.dataUrl = dataUrl;
+              budget -= dataUrl.length;
+            } else if (dataUrl) {
+              entry.overBudget = true;
+            } else {
+              entry.failed = true;
+            }
           }
         }
       }
@@ -581,23 +783,125 @@
     }
   }
 
+  // The length of a blob as a data: URL (base64), as blobToDataUrl writes it.
+  function dataUrlLength(bytes, type) {
+    const normalized = normalizeMimeType(type);
+    const safeType = /^[\w.+-]+\/[\w.+-]+$/.test(normalized) ? normalized : "application/octet-stream";
+    return `data:${safeType};base64,`.length + 4 * Math.ceil(Math.max(0, Number(bytes) || 0) / 3);
+  }
+
+  function normalizeMimeType(type) {
+    return String(type || "").split(";")[0].trim().toLowerCase();
+  }
+
+  // Resolves a site download link against the current page and keeps only
+  // same-origin links (on https when the page itself is https).
+  function sameOriginDownloadUrl(address) {
+    if (typeof address !== "string" || !address.trim()) return "";
+    let parsed;
+    try {
+      parsed = new URL(address, location.href);
+    } catch (_error) {
+      return "";
+    }
+    if (parsed.origin !== location.origin) return "";
+    if (location.protocol === "https:" && parsed.protocol !== "https:") return "";
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.href;
+  }
+
+  // Reads a response body up to maxBytes, checking content-length first and
+  // cancelling the stream as soon as the limit is exceeded.
+  async function readBoundedBlob(response, maxBytes) {
+    const headers = response && response.headers && typeof response.headers.get === "function" ? response.headers : null;
+    const headerLength = headers ? headers.get("content-length") : null;
+    if (headerLength !== null && headerLength !== "") {
+      const declared = Number(headerLength);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        if (response.body && typeof response.body.cancel === "function") {
+          try {
+            await response.body.cancel();
+          } catch (_error) {
+            // Ignore stream cancellation errors.
+          }
+        }
+        return { blob: null, tooLarge: declared };
+      }
+    }
+    const contentType = headers ? headers.get("content-type") || "" : "";
+    if (response && response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (!step || step.done) break;
+          const value = step.value;
+          if (!value) continue;
+          let bytes = null;
+          if (ArrayBuffer.isView(value)) {
+            bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          } else if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === "[object ArrayBuffer]") {
+            bytes = new Uint8Array(value);
+          }
+          if (!bytes) continue;
+          total += bytes.byteLength;
+          if (total > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch (_error) {
+              // Ignore stream cancellation errors.
+            }
+            // Only a lower bound: the rest was never read.
+            return { blob: null, tooLarge: maxBytes, atLeast: true };
+          }
+          chunks.push(bytes);
+        }
+      } finally {
+        if (typeof reader.releaseLock === "function") {
+          try {
+            reader.releaseLock();
+          } catch (_error) {
+            // Ignore lock release errors.
+          }
+        }
+      }
+      return { blob: new Blob(chunks, contentType ? { type: contentType } : undefined), tooLarge: 0 };
+    }
+    const blob = await response.blob();
+    if (blob.size > maxBytes) {
+      return { blob: null, tooLarge: blob.size };
+    }
+    return { blob, tooLarge: 0 };
+  }
+
   // A same-origin download, given up after a while and above a size.
   async function fetchBlob(address, deadline, maxBytes) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const wait = Math.max(0, Math.min(FETCH_TIMEOUT_MS * 2, deadline - Date.now()));
     const timer = setTimeout(() => controller && controller.abort(), wait);
     try {
-      const response = await fetch(address, { credentials: "include", ...(controller ? { signal: controller.signal } : {}) });
-      if (!response.ok) return null;
-      const length = Number(response.headers.get("content-length"));
-      if (Number.isFinite(length) && length > maxBytes) return null;
-      const blob = await response.blob();
-      return blob.size <= maxBytes ? blob : null;
+      const response = await fetch(address, { credentials: "same-origin", ...(controller ? { signal: controller.signal } : {}) });
+      if (!response.ok) return { blob: null, tooLarge: 0 };
+      return await readBoundedBlob(response, maxBytes);
     } catch (_error) {
-      return null;
+      return { blob: null, tooLarge: 0 };
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function blobToText(blob) {
+    if (typeof blob.text === "function") {
+      return blob.text();
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+      reader.onerror = () => reject(reader.error || new Error("Could not read blob as text."));
+      reader.readAsText(blob);
+    });
   }
 
   function blobToDataUrl(blob, type) {
@@ -607,8 +911,9 @@
         const value = typeof reader.result === "string" ? reader.result : "";
         // FileReader names the blob's own type; a missing one becomes the
         // declared type, else a generic one.
-        const safeType = /^[\w.+-]+\/[\w.+-]+$/.test(String(type || "")) ? type : "application/octet-stream";
-        resolve(value.replace(/^data:(?:[^;,]*)?(;base64,)/, `data:${safeType}$1`));
+        const normalized = normalizeMimeType(type);
+        const safeType = /^[\w.+-]+\/[\w.+-]+$/.test(normalized) ? normalized : "application/octet-stream";
+        resolve(value.replace(/^data:[^,]*(;base64,)/i, `data:${safeType}$1`));
       };
       reader.onerror = () => resolve("");
       reader.readAsDataURL(blob);
@@ -627,27 +932,31 @@
     const deadline = Date.now() + IMAGE_DEADLINE_MS;
     let budget = IMAGE_BUDGET_CHARS;
     let pictured = 0;
-    let missing = 0;
     const pictureBudget = { charges: new Map(), overflow: new Set() };
     for (const address of addresses.slice(0, MAX_IMAGES)) {
       if (Date.now() >= deadline || !sameConversation()) break;
       if (typeof address !== "string" || /^data:/i.test(address) || !/^(?:https?:|blob:)/i.test(address)) continue;
       let entry = null;
       const blob = await fetchImage(address, deadline);
-      if (blob && /^image\//i.test(blob.type || "image/") && blob.size * 1.4 <= budget) {
-        const dataUrl = await blobToDataUrl(blob, /^image\/[\w.+-]+$/i.test(blob.type) ? blob.type : "image/png");
+      if (!sameConversation()) break;
+      const mimeType = blob ? normalizeMimeType(blob.type) : "";
+      if (blob && /^image\/[\w.+-]+$/.test(mimeType) && dataUrlLength(blob.size, mimeType) <= budget) {
+        const dataUrl = await blobToDataUrl(blob, mimeType);
+        if (!sameConversation()) break;
         if (dataUrl) entry = { dataUrl };
       }
+      if (!sameConversation()) break;
       const element = entry ? null : liveImage(address);
       if (!entry && element) {
         const copy = canvasCopy(element, budget);
         if (copy) entry = { dataUrl: copy };
       }
-      if (!entry && element && pictured < MAX_PICTURED_IMAGES && Date.now() < deadline) {
+      if (!entry && element && pictured < MAX_PICTURED_IMAGES && Date.now() < deadline && sameConversation()) {
         const rect = element.getBoundingClientRect();
         if (rect.width >= MIN_PICTURED_IMAGE && rect.height >= MIN_PICTURED_IMAGE) {
           pictured += 1;
-          const picture = await pictureVisual(core, element, address, pictureBudget);
+          const picture = await pictureVisual(core, element, address, pictureBudget, sameConversation);
+          if (!sameConversation()) break;
           const after = element.getBoundingClientRect();
           // Only a picture of the whole image (not a part a carousel shows).
           if (picture && picture.width >= after.width * 0.95 - 1 && picture.height >= after.height * 0.95 - 1 &&
@@ -659,14 +968,16 @@
       if (entry && entry.dataUrl.length <= budget) {
         images[address] = entry;
         budget -= entry.dataUrl.length;
-      } else if (/^blob:/i.test(address)) {
-        missing += 1;
       }
     }
-    if (missing > 0) {
-      warnings.push(missing === 1
-        ? "1 image that only existed in the open page (an upload or a generated image) could not be saved in the file; it is shown by its description."
-        : `${missing} images that only existed in the open page (uploads or generated images) could not be saved in the file; they are shown by their descriptions.`);
+    if (sameConversation()) {
+      const requestedBlobs = [...new Set((addresses || []).filter((address) => typeof address === "string" && /^blob:/i.test(address)))];
+      const missing = requestedBlobs.filter((address) => !images[address]).length;
+      if (missing > 0) {
+        warnings.push(missing === 1
+          ? "1 image that only existed in the open page (an upload or a generated image) could not be saved in the file; it is shown by its description."
+          : `${missing} images that only existed in the open page (uploads or generated images) could not be saved in the file; they are shown by their descriptions.`);
+      }
     }
     return { images, warnings };
   }
@@ -685,12 +996,12 @@
       const response = await fetch(address, {
         // The site's own images with its sign-in; other servers only when they
         // allow it, and without the site's cookies.
-        ...(sameOrigin ? { credentials: "include" } : { mode: "cors", credentials: "omit" }),
+        ...(sameOrigin ? { credentials: "same-origin" } : { mode: "cors", credentials: "omit" }),
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (!response.ok) return null;
-      const blob = await response.blob();
-      return blob.size > 0 && blob.size <= MAX_IMAGE_BYTES ? blob : null;
+      const { blob } = await readBoundedBlob(response, MAX_IMAGE_BYTES);
+      return blob && blob.size > 0 ? blob : null;
     } catch (_error) {
       return null;
     } finally {
@@ -698,15 +1009,18 @@
     }
   }
 
-  // The page's <img> showing this address (loaded), if it is still there.
+  // The page's <img> showing this address (loaded), if it is still there; one
+  // on screen before a copy the page keeps hidden (ChatGPT's previous chat).
   function liveImage(address) {
+    let hidden = null;
     for (const image of document.images) {
       if ((image.currentSrc === address || image.getAttribute("src") === address || image.src === address) &&
         image.complete && image.naturalWidth > 0) {
-        return image;
+        if (!image.closest("[data-app-shell-active-page='false']")) return image;
+        hidden = hidden || image;
       }
     }
-    return null;
+    return hidden;
   }
 
   // A loaded image drawn on a canvas, when the browser lets the page read it
@@ -753,7 +1067,19 @@
     const wait = Math.max(0, Math.min(FETCH_TIMEOUT_MS, deadline - Date.now()));
     const timer = setTimeout(() => controller && controller.abort(), wait);
     try {
-      const response = await fetch(path, { credentials: "include", ...init, ...(controller ? { signal: controller.signal } : {}) });
+      // The site's own API only: a path on another origin is not requested,
+      // and a redirect to one fails ("same-origin" mode) instead of carrying
+      // the request and its cookies there.
+      const url = new URL(path, location.origin);
+      if (url.origin !== location.origin) {
+        return null;
+      }
+      const response = await fetch(url.pathname + url.search, {
+        ...init,
+        mode: "same-origin",
+        credentials: "same-origin",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
       return response.ok ? await response.json() : null;
     } catch (_error) {
       return null;
@@ -764,19 +1090,31 @@
 
   const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
+  function conversationIdFromPath(siteId, pathname) {
+    const path = String(pathname || "");
+    if (siteId === "claude") {
+      return (new RegExp(`/chat/(${UUID})`, "i").exec(path) || [])[1] || "";
+    }
+    if (siteId === "chatgpt") {
+      return (new RegExp(`/c/(${UUID})`, "i").exec(path) || [])[1] || "";
+    }
+    return "";
+  }
+
   // Claude's page loads the conversation from its own API with the page's
   // sign-in; a conversation belongs to one of the account's organizations, and
   // the others answer 403.
-  async function readClaudeConversation(deadline) {
-    const id = (new RegExp(`/chat/(${UUID})`, "i").exec(location.pathname) || [])[1];
-    if (!id) return null;
+  async function readClaudeConversation(deadline, id, sameConversation) {
+    if (!id || (sameConversation && !sameConversation())) return null;
     const organizations = await fetchJson("/api/organizations", {}, deadline);
+    if (sameConversation && !sameConversation()) return null;
     const ids = (Array.isArray(organizations) ? organizations : [])
       .map((organization) => organization && organization.uuid)
       .filter((uuid) => typeof uuid === "string" && new RegExp(`^${UUID}$`, "i").test(uuid));
     for (const organization of ids) {
-      if (Date.now() >= deadline) break;
+      if (Date.now() >= deadline || (sameConversation && !sameConversation())) break;
       const data = await fetchJson(`/api/organizations/${organization}/chat_conversations/${id}?tree=True&rendering_mode=messages&render_all_tools=true`, {}, deadline);
+      if (sameConversation && !sameConversation()) return null;
       if (data && Array.isArray(data.chat_messages)) {
         return data;
       }
@@ -786,12 +1124,12 @@
 
   // ChatGPT's page loads the conversation with the session's access token,
   // which stays in this function.
-  async function readChatGptConversation(deadline, knownToken) {
-    const id = (new RegExp(`/c/(${UUID})`, "i").exec(location.pathname) || [])[1];
-    if (!id) return null;
+  async function readChatGptConversation(deadline, knownToken, id, sameConversation) {
+    if (!id || (sameConversation && !sameConversation())) return null;
     const token = knownToken || await chatGptToken(deadline);
-    if (!token) return null;
+    if (!token || (sameConversation && !sameConversation())) return null;
     const data = await fetchJson(`/backend-api/conversation/${id}`, { headers: { Authorization: `Bearer ${token}` } }, deadline);
+    if (sameConversation && !sameConversation()) return null;
     return data && data.mapping ? data : null;
   }
 
@@ -880,7 +1218,10 @@
   // screenshot of the tab cropped to the part of it the page shows. A visual
   // taller than the window is pictured from its top. Resolves to the picture
   // ({ dataUrl, width, height }) or null.
-  async function pictureVisual(core, element, key, budget) {
+  async function pictureVisual(core, element, key, budget, sameConversation) {
+    if (sameConversation && !sameConversation()) {
+      return null;
+    }
     const target = core.visualPictureElement(element);
     if (!target || typeof target.getBoundingClientRect !== "function") {
       return null;
@@ -922,6 +1263,9 @@
       // view; a drawing in the page itself is ready sooner.
       const framed = target.localName === "iframe" || Boolean(target.querySelector && target.querySelector("iframe"));
       await new Promise((resolve) => setTimeout(resolve, framed ? 1500 : 400));
+      if (sameConversation && !sameConversation()) {
+        return null;
+      }
       let before = target.getBoundingClientRect();
       let box = visibleBox(element, target, before);
       // Centered, a floating control near the bottom (a scroll-down button,
@@ -930,6 +1274,9 @@
       if (!tall && (!box || box.height < Math.min(window.innerHeight, before.height) - 2)) {
         place(true);
         await new Promise((resolve) => setTimeout(resolve, 200));
+        if (sameConversation && !sameConversation()) {
+          return null;
+        }
         const higher = target.getBoundingClientRect();
         const higherBox = visibleBox(element, target, higher);
         if (higherBox && (!box || higherBox.height > box.height)) {
@@ -938,12 +1285,15 @@
         } else if (box) {
           place(false);
           await new Promise((resolve) => setTimeout(resolve, 200));
+          if (sameConversation && !sameConversation()) {
+            return null;
+          }
           before = target.getBoundingClientRect();
           box = visibleBox(element, target, before);
         }
       }
       const view = viewState();
-      if (!box) {
+      if (!box || (sameConversation && !sameConversation())) {
         return null;
       }
       let response;
@@ -952,11 +1302,13 @@
           kind: "capture-visual",
           rect: box,
           viewport: { width: window.innerWidth, height: window.innerHeight },
+          // The worker takes the screenshot only while the tab still shows it.
+          page: location.origin + location.pathname,
         });
       } catch (_error) {
         return null;
       }
-      if (!response || !response.ok || typeof response.dataUrl !== "string") {
+      if (!response || !response.ok || typeof response.dataUrl !== "string" || (sameConversation && !sameConversation())) {
         return null;
       }
       // The screenshot shows the box measured before it only if nothing moved,
@@ -978,7 +1330,9 @@
       budget.overflow.delete(key);
       return { dataUrl: response.dataUrl, width: Math.round(box.width), height: Math.round(box.height) };
     } finally {
-      restoreScroll();
+      if (!sameConversation || sameConversation()) {
+        restoreScroll();
+      }
     }
   }
 

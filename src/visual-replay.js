@@ -31,7 +31,7 @@
 
   // Bump whenever this file changes: the worker re-injects a tab's stale copy
   // when this differs (src/background.js).
-  const REPLAY_VERSION = 3;
+  const REPLAY_VERSION = 4;
   // A source larger than this is not a visual (or not one worth a frame).
   const MAX_SOURCE_CHARS = 2 * 1024 * 1024;
   // A message read for chart markers (a part longer than this is not read, so
@@ -112,16 +112,32 @@
     const messageId = String(message.id || node.id || "");
     const parts = message.content && Array.isArray(message.content.parts) ? message.content.parts : [];
     const charts = [];
+    const add = (object) => {
+      const content = object && object.chart && object.chart.content;
+      if (content && typeof content === "object" && !Array.isArray(content)) {
+        charts.push({ title: String((content.meta && content.meta.title) || ""), spec: content, messageId });
+      }
+    };
     for (const part of parts) {
       if (typeof part !== "string" || part.length > MAX_MESSAGE_CHARS) {
         continue;
       }
-      for (const object of genuiObjects(part)) {
-        const content = object && object.chart && object.chart.content;
-        if (content && typeof content === "object" && !Array.isArray(content)) {
-          charts.push({ title: String((content.meta && content.meta.title) || ""), spec: content, messageId });
-        }
-      }
+      genuiObjects(part).forEach(add);
+    }
+    // Some clients get the reply rewritten (ChatGPT's component layout of
+    // 2026-12 stores tags such as "<MapWidgetV2 .../>" in the text); each
+    // widget's content reference keeps the marker as written.
+    if (charts.length === 0) {
+      const references = message.metadata && Array.isArray(message.metadata.content_references)
+        ? message.metadata.content_references.filter((reference) => reference && typeof reference.matched_text === "string" &&
+          reference.matched_text.length <= MAX_MESSAGE_CHARS && reference.matched_text.includes("genui"))
+        : [];
+      references
+        .map((reference, order) => ({ reference, order }))
+        .sort((a, b) => (Number.isFinite(a.reference.start_idx) && Number.isFinite(b.reference.start_idx)
+          ? a.reference.start_idx - b.reference.start_idx
+          : a.order - b.order))
+        .forEach(({ reference }) => genuiObjects(reference.matched_text).forEach(add));
     }
     return charts;
   }
@@ -697,11 +713,13 @@
   const ONLY_COMMENTS = /^\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*$/;
 
   // The libraries a document loads: each <script src> (empty apart from
-  // comments) and each rel=stylesheet link, with its place.
+  // comments) and each rel=stylesheet link, with its place. (Not one already
+  // in the document as a data: address.)
   function libraryTags(doc) {
     const tags = [];
     for (const token of startTags(doc)) {
       const attributes = parseAttributes(token.attributes);
+      if (/^\s*data:/i.test(attributes.get("src") || attributes.get("href") || "")) continue;
       if (token.name === "script") {
         if (attributes.has("src") && ONLY_COMMENTS.test(token.body || "")) {
           tags.push({ kind: "script", start: token.start, end: token.end, url: attributes.get("src"), attributes });
@@ -751,6 +769,18 @@
   // web when the libraries are saved in the file.
   function remoteImports(doc) {
     const urls = new Set();
+    // import x from "...", import "...", export ... from "..." (modules
+    // only) and import("...") anywhere; other addresses in the code (an SVG
+    // namespace, a link) are not libraries.
+    const scan = (code, isModule) => {
+      const patterns = [/\bimport\s*\(\s*["'`](https?:\/\/[^"'`\s]+)["'`]/g];
+      if (isModule) {
+        patterns.push(/\b(?:import|export)\b[^;"'`]*?\bfrom\s*["'](https?:\/\/[^"'\s]+)["']/g, /\bimport\s*["'](https?:\/\/[^"'\s]+)["']/g);
+      }
+      for (const pattern of patterns) {
+        for (const found of code.matchAll(pattern)) urls.add(found[1]);
+      }
+    };
     for (const token of startTags(doc)) {
       if (token.name !== "script" || token.body == null) continue;
       const attributes = parseAttributes(token.attributes);
@@ -760,24 +790,33 @@
         try {
           const map = JSON.parse(token.body);
           const values = [...Object.values(map.imports || {}), ...Object.values(map.scopes || {}).flatMap((scope) => Object.values(scope || {}))];
-          values.filter((value) => typeof value === "string" && /^https?:\/\//i.test(value)).forEach((value) => urls.add(value));
+          for (const value of values) {
+            if (typeof value !== "string") continue;
+            if (/^https?:\/\//i.test(value)) urls.add(value);
+            // A page's own module the export linked in (src/site-content.js
+            // inlinePageAssets): what it imports from the web.
+            const linked = /^data:text\/javascript;base64,([A-Za-z0-9+/=]*)$/i.exec(value);
+            if (linked) scan(utf8FromBase64(linked[1]), true);
+          }
         } catch (_error) {
           // not a map the browser would use either
         }
         continue;
       }
-      // import x from "...", import "...", export ... from "..." (modules
-      // only) and import("...") anywhere; other addresses in the code (an SVG
-      // namespace, a link) are not libraries.
-      const patterns = [/\bimport\s*\(\s*["'`](https?:\/\/[^"'`\s]+)["'`]/g];
-      if (type === "module") {
-        patterns.push(/\b(?:import|export)\b[^;"'`]*?\bfrom\s*["'](https?:\/\/[^"'\s]+)["']/g, /\bimport\s*["'](https?:\/\/[^"'\s]+)["']/g);
-      }
-      for (const pattern of patterns) {
-        for (const found of token.body.matchAll(pattern)) urls.add(found[1]);
-      }
+      scan(token.body, type === "module");
     }
     return [...urls];
+  }
+
+  function utf8FromBase64(value) {
+    try {
+      const binary = atob(value);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+      return new TextDecoder().decode(bytes);
+    } catch (_error) {
+      return "";
+    }
   }
 
   // The hosts a document loads libraries from, for the note under the visual.

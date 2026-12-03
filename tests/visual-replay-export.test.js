@@ -76,6 +76,9 @@ test("a visual with an interactive version gets a closed, sandboxed replay secti
   // The page allows scripts only because its frames inherit its policy; it has none itself.
   assert.match(cspOf(page), /script-src 'unsafe-inline' 'unsafe-eval' https: data:;/);
   assert.match(cspOf(page), /frame-src blob:;/, "the poster's blob: copy of the replay (review C3)");
+  // A web page artifact's linked JSON and CSS modules (data: addresses).
+  assert.match(cspOf(page), /connect-src https: data:;/);
+  assert.match(cspOf(page), /style-src 'unsafe-inline' https: data:;/);
   assert.match(cspOf(page), /base-uri 'none'/);
   assert.equal(page.querySelectorAll("script").length, 0);
   // The Excalidraw row has no replay and stays a plain box.
@@ -193,7 +196,8 @@ test("a Claude export reads the widget code from the conversation data and runs 
   });
   const result = await run();
   assert.deepEqual(fetches.map((entry) => entry.address), ["/api/organizations", conversationPath(org1), conversationPath(org2)]);
-  assert.ok(fetches.every((entry) => entry.init.credentials === "include"));
+  // The site's own API, with its sign-in, and never another origin (Codex review 2026-12-03).
+  assert.ok(fetches.every((entry) => entry.init.credentials === "same-origin" && entry.init.mode === "same-origin"));
   assert.ok(messages.some((message) => message.kind === "export-progress" && message.info.phase === "replays"));
   assert.ok(!messages.some((message) => message.kind === "replay-fetch"), "nothing is fetched for embedding by default");
   const page = new JSDOM(result.content).window.document;

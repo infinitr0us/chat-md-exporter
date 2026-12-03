@@ -140,7 +140,7 @@ function loadBackground(mock) {
   mock.timers = new Map();
   let nextTimerId = 1;
   const sandbox = {
-    chrome: mock.chrome, console, TextEncoder,
+    chrome: mock.chrome, console, TextEncoder, URL,
     setTimeout: (callback, delay) => {
       const id = nextTimerId++;
       mock.timers.set(id, { callback, delay });
@@ -231,7 +231,7 @@ test("an HTML export injects its libraries once, asks the page for HTML and save
   const htmlFiles = "files:vendor/markdown-it/markdown-it.min.js,vendor/temml/temml.min.js,vendor/temml/temml-assets.js,src/html-export.js,src/visual-replay.js";
   const firstRun = calls.slice(0, calls.indexOf("--")).filter((call) => call.startsWith("files:") && !call.includes("page-math-sources"));
   assert.deepEqual(firstRun, [htmlFiles, "files:src/content-script.js"]);
-  assert.ok(calls.includes('func:["html"]'), "the page is asked for HTML");
+  assert.ok(calls.includes('func:["html",""]'), "the page is asked for HTML");
   assert.ok(!calls.slice(calls.indexOf("--")).includes(htmlFiles), "a tab that has the libraries is not injected again");
 });
 
@@ -257,13 +257,17 @@ test("an HTML export whose name Chrome rejects falls back to a .html name", asyn
   assert.match(mock.state.downloadCalls[1].filename, /^chat-export-\d{8}T\d{6}Z\.html$/);
 });
 
+// The conversation the content script pictures, and the tab's address for it.
+const PAGE = "https://chatgpt.com/c/abc-123";
+const PAGE_URL = `${PAGE}?model=x#part`;
+
 test("a visual's picture is the tab's screenshot cropped to it, only during an export and while the tab is in view", async () => {
   const mock = createChromeMock();
   const drawn = [];
   const captures = [];
   let active = true;
   mock.chrome.tabs = {
-    get: async (id) => ({ id, active, windowId: 7 }),
+    get: async (id) => ({ id, active, windowId: 7, url: PAGE_URL }),
     captureVisibleTab: async (windowId, options) => {
       captures.push([windowId, options.format]);
       return "data:image/png;base64,iVBORw0KGgo=";
@@ -284,7 +288,7 @@ test("a visual's picture is the tab's screenshot cropped to it, only during an e
   mock.state.scanGate = new Promise((resolve) => { release = resolve; });
   const handler = loadBackground(mock);
   const ask = (tabId) => new Promise((resolve) => {
-    handler({ kind: "capture-visual", rect: { left: 100, top: 50, width: 300, height: 200 }, viewport: { width: 1000, height: 800 } }, { tab: { id: tabId } }, resolve);
+    handler({ kind: "capture-visual", rect: { left: 100, top: 50, width: 300, height: 200 }, viewport: { width: 1000, height: 800 }, page: PAGE }, { tab: { id: tabId } }, resolve);
   });
 
   assert.equal((await ask(31)).ok, false, "no export is running in that tab");
@@ -310,7 +314,7 @@ function pictureMock() {
   mock.tabState = new Map();
   mock.captures = [];
   mock.chrome.tabs = {
-    get: async (id) => ({ id, windowId: 7, active: true, ...(mock.tabState.get(id) || {}) }),
+    get: async (id) => ({ id, windowId: 7, active: true, url: PAGE_URL, ...(mock.tabState.get(id) || {}) }),
     captureVisibleTab: async (windowId) => {
       mock.captures.push(windowId);
       if (mock.duringCapture) mock.duringCapture();
@@ -336,8 +340,8 @@ function pictureMock() {
   return mock;
 }
 
-const askPicture = (handler, tabId) => new Promise((resolve) => {
-  handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 } }, { tab: { id: tabId } }, resolve);
+const askPicture = (handler, tabId, extra = {}) => new Promise((resolve) => {
+  handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 }, page: PAGE, ...extra }, { tab: { id: tabId } }, resolve);
 });
 
 test("a screenshot taken while the user switched tabs is thrown away", async () => {
@@ -394,7 +398,7 @@ test("only the page of a tab running an HTML export gets screenshots, and only o
   mock.state.scanGate = new Promise((resolve) => { release = resolve; });
   const handler = loadBackground(mock);
   const ask = (tabId, extra = {}) => new Promise((resolve) => {
-    handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 }, ...extra }, { tab: { id: tabId }, frameId: extra.frameId ?? 0 }, resolve);
+    handler({ kind: "capture-visual", rect: { left: 0, top: 0, width: 100, height: 100 }, viewport: { width: 1000, height: 800 }, page: PAGE, ...extra }, { tab: { id: tabId }, frameId: extra.frameId ?? 0 }, resolve);
   });
   // Fires the worker's 600 ms spacing timers (the mock never runs timers itself).
   const settle = async (promise) => {
@@ -974,4 +978,86 @@ test("libraries for the offline option come only from library CDNs, without cook
     assert.equal(mock.cancelled, 1, "the oversize stream stopped early");
     assert.equal((await ask(handler, { kind: "replay-fetch", url: lib, as: "text" }, { ...page, frameId: 2 })).ok, false);
   });
+});
+
+// Codex review 2026-12-03: a request that waited in the queue while the tab
+// opened another conversation must not picture that one.
+test("a screenshot is taken only while the tab still shows the page that asked for it", async () => {
+  const mock = pictureMock();
+  let release;
+  mock.state.scanGate = new Promise((resolve) => { release = resolve; });
+  const handler = loadBackground(mock);
+  // Fires the worker's 600 ms spacing timers (the mock never runs timers
+  // itself), after `beforeTimers` when given: the tab changes while it waits.
+  const settle = async (promise, beforeTimers) => {
+    let done = false;
+    let value;
+    promise.then((result) => { done = true; value = result; });
+    for (let round = 0; round < 50 && !done; round += 1) {
+      await flushMicrotasks();
+      if (mock.timers.size > 0 && beforeTimers) {
+        beforeTimers();
+        beforeTimers = null;
+      }
+      for (const [id, timer] of [...mock.timers]) {
+        if (timer.delay <= 600) {
+          mock.timers.delete(id);
+          timer.callback();
+        }
+      }
+    }
+    assert.ok(done, "the request settled");
+    return value;
+  };
+  const other = "https://chatgpt.com/c/other-456";
+  const pending = startExport(handler, 71, "html");
+  await flushMicrotasks();
+  assert.equal((await settle(askPicture(handler, 71))).ok, true, "the same page, with another query and fragment");
+  assert.equal(mock.captures.length, 1);
+  const queued = await settle(askPicture(handler, 71), () => mock.tabState.set(71, { url: other }));
+  assert.equal(queued.ok, false, "the tab opened another conversation while the request waited its turn");
+  assert.equal(mock.captures.length, 1, "and nothing was pictured");
+  assert.equal((await settle(askPicture(handler, 71))).ok, false, "another conversation in the tab");
+  mock.tabState.set(71, { url: undefined });
+  assert.equal((await settle(askPicture(handler, 71))).ok, false, "no access to the tab's address");
+  assert.equal((await settle(askPicture(handler, 71, { page: "" }))).ok, false, "an empty page and no address");
+  mock.tabState.delete(71);
+  assert.equal((await settle(askPicture(handler, 71, { page: undefined }))).ok, false, "a request that names no page");
+  assert.equal(mock.captures.length, 1);
+  mock.duringCapture = () => mock.tabState.set(71, { url: other });
+  const during = await settle(askPicture(handler, 71));
+  assert.equal(during.ok, false, "the tab opened another conversation while it was pictured");
+  assert.equal(mock.captures.length, 2);
+  release();
+  mock.fireChanged({ id: 1, state: { current: "complete" } });
+  assert.equal((await pending).ok, true);
+});
+
+// Codex review 2026-12-03: the popup's page reaches the page, and the page's
+// own reason for failing reaches the popup (Chrome may return no result for a
+// rejected promise, so the injected function returns it as data).
+test("the export is told the popup's page, and the page's own failure reaches the popup", async () => {
+  const mock = createChromeMock();
+  const asked = [];
+  const original = mock.chrome.scripting.executeScript;
+  mock.chrome.scripting.executeScript = async (details) => {
+    if (!details.func || details.func.toString().includes("__version")) return original(details);
+    asked.push(details.args);
+    const window = {
+      ChatMarkdownExporterContent: {
+        exportCurrentConversation: async (request) => {
+          throw new Error(`Another conversation was opened (${request.expectedPage}).`);
+        },
+      },
+    };
+    const run = new Function("window", "args", `return (${details.func.toString()})(...args);`);
+    return [{ result: await run(window, details.args) }];
+  };
+  const handler = loadBackground(mock);
+  const response = await new Promise((resolve) => {
+    handler({ kind: "start-export", tabId: 81, format: "html", page: "https://chatgpt.com/c/abc" }, {}, resolve);
+  });
+  assert.equal(JSON.stringify(asked), JSON.stringify([["html", "https://chatgpt.com/c/abc"]]));
+  assert.equal(response.ok, false);
+  assert.equal(response.error, "Another conversation was opened (https://chatgpt.com/c/abc).");
 });

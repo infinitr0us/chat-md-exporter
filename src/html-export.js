@@ -34,7 +34,7 @@
 
   // Bump whenever this file changes, like the core's CORE_VERSION: the worker
   // re-injects a tab's stale copy when this differs (src/background.js).
-  const HTML_EXPORT_VERSION = 4;
+  const HTML_EXPORT_VERSION = 7;
   const PROMPT_EXCERPT_LENGTH = 90;
   // A file's text is also offered for download up to this size (it is then in
   // the page twice: shown, and as the download).
@@ -46,10 +46,13 @@
   // checked in Chromium 2026-12-02), so this is what a replay may do: its own
   // scripts, libraries from the web or saved in the file (data: scripts), and
   // the blob: copy of itself its poster switches to (src/visual-replay.js).
+  // A web page artifact's own JSON and CSS modules are data: addresses too
+  // (src/site-content.js inlinePageAssets), loaded under connect-src and
+  // style-src; a data: address holds only text already in the file.
   // The page itself has no script element; each frame is sandboxed without
   // allow-same-origin.
-  const REPLAY_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data:; style-src 'unsafe-inline' https:; " +
-    "font-src data: https:; img-src https: http: data: blob:; connect-src https:; media-src https: data: blob:; " +
+  const REPLAY_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data:; style-src 'unsafe-inline' https: data:; " +
+    "font-src data: https:; img-src https: http: data: blob:; connect-src https: data:; media-src https: data: blob:; " +
     "frame-src blob:; worker-src blob:; base-uri 'none'; form-action 'none'";
   // Never allow-same-origin: a srcdoc frame with it would share the page's
   // origin. Forms (a calculator's submit handler), alerts, links in a new tab
@@ -89,7 +92,11 @@
     // Interactive versions, by visual key: { poster, height, hosts, embedded,
     // note }, from src/content-script.js (poster: src/visual-replay.js).
     const replays = options.visualReplays && typeof options.visualReplays === "object" ? options.visualReplays : {};
-    const resolver = createTokenResolver(tokens, temml, pictures, replays, storedImages(options.images), markdownit);
+    // Left out to keep the export within Chrome's size limit, when the content
+    // script asks (src/content-script.js): the download copies of the cards'
+    // content, then the content itself.
+    const contentOptions = { omitDownloads: options.omitContentDownloads === true, omitText: options.omitContentText === true };
+    const resolver = createTokenResolver(tokens, temml, pictures, replays, storedImages(options.images), markdownit, contentOptions);
     const md = createMarkdownRenderer(markdownit, tokens, resolver);
     const exportedAt = normalizeExportedAt(options.exportedAt);
     const title = String(conversation.title || "Conversation");
@@ -165,7 +172,9 @@
       "",
     ].filter((part) => part !== "").join("\n");
 
-    return { html, warnings };
+    // What the content script's size limit can still leave out, and what it did.
+    const { contentDownloads, contentTexts, contentDownloadsLeftOut, contentTextsLeftOut } = resolver.stats;
+    return { html, warnings, stats: { contentDownloads, contentTexts, contentDownloadsLeftOut, contentTextsLeftOut } };
   }
 
   function renderMessage(message, md, resolver) {
@@ -400,9 +409,12 @@
     return replay;
   }
 
-  function createTokenResolver(tokens, temml, pictures = {}, replays = {}, images = new Map(), markdownit = null) {
+  function createTokenResolver(tokens, temml, pictures = {}, replays = {}, images = new Map(), markdownit = null, contentOptions = {}) {
     const prefix = tokens.prefix;
-    const stats = { mathErrors: 0, replays: 0 };
+    // contentDownloads / contentTexts: the cards' download links and their
+    // content as written (or left out by contentOptions), for the content
+    // script's size limit and its warnings.
+    const stats = { mathErrors: 0, replays: 0, contentDownloads: 0, contentTexts: 0, contentDownloadsLeftOut: 0, contentTextsLeftOut: 0 };
     const mathCache = new Map();
     const tokenPattern = new RegExp(`${prefix}(${TOKEN_KEY})x`, "g");
     const wholeToken = new RegExp(`^${prefix}(\\d+)x$`);
@@ -557,9 +569,12 @@
         return `<span class="visual-inline attachment-inline"><span class="visual-title">${escapeHtml(label)}: ${titleHtml}</span>${kind}</span>`;
       }
       const head = `<span class="visual-label"><span class="attachment-label">${escapeHtml(label)}</span><span class="visual-title">${titleHtml}</span>${kind}</span>`;
-      const text = typeof entry.text === "string" ? entry.text : null;
+      const leftOut = contentOptions.omitText === true && typeof entry.text === "string";
+      const text = typeof entry.text === "string" && !leftOut ? entry.text : null;
       const parts = [];
+      if (leftOut) stats.contentTextsLeftOut += 1;
       if (text !== null) {
+        stats.contentTexts += 1;
         const size = formatSize(text.length);
         const runnable = entry.runnable ? replayFor(replays, entry) : null;
         if (runnable) {
@@ -577,17 +592,32 @@
             `<div class="code-block">${languageLabel}<pre><code${className}>${escapeHtml(text)}</code></pre></div></details>`);
         }
       }
-      const download = downloadAddress(entry, text);
+      // Encoded once, and not at all once downloads are left out: the size
+      // retries render a large export again.
+      const download = contentOptions.omitDownloads === true ? "" : downloadAddress(entry, text);
+      if (!download && downloadable(entry, typeof entry.text === "string" ? entry.text : null)) stats.contentDownloadsLeftOut += 1;
       if (download) {
+        stats.contentDownloads += 1;
         const name = String(entry.name || title);
         parts.push(`<a class="attachment-download" href="${escapeAttribute(download)}" download="${escapeAttribute(name)}">Download ${escapeHtml(name)}</a>`);
       }
       if (text === null) {
-        const note = entry.tooLarge > 0
-          ? `Content not included: ${formatSize(entry.tooLarge)} of text.`
-          : entry.binary
-            ? (download ? "" : "Not stored: this file is not text and was too large to keep in this page.")
-            : "Not captured: the export could not read its content.";
+        const stored = STORED_FILE.test(String(entry.dataUrl || ""));
+        const note = leftOut
+          ? "Content left out to keep the export within Chrome's size limit."
+          : entry.omitted
+            ? "Content not included: the export's limit for the content of artifacts and files was reached."
+            : entry.tooLarge > 0
+              ? `Content not included: ${formatSize(entry.tooLarge)} of text.`
+              : entry.tooLargeBytes > 0
+                ? `Not included: the file is ${entry.tooLargeAtLeast ? "more than " : ""}${formatBytes(entry.tooLargeBytes)}, larger than the export reads.`
+                : entry.failed
+                  ? "Not captured: the file could not be downloaded from the site."
+                  : entry.binary
+                    ? (download ? ""
+                      : stored ? "Not stored: left out to keep the export within Chrome's size limit."
+                        : "Not stored: this file is not text and was too large to keep in this page.")
+                    : "Not captured: the export could not read its content.";
         if (note) parts.push(`<span class="visual-note">${escapeHtml(note)}</span>`);
       }
       return `<div class="visual attachment" role="group" aria-label="${escapeAttribute(`${label}: ${title}`)}">${head}${parts.join("")}</div>`;
@@ -595,11 +625,19 @@
 
     // A file with a name can be saved from the page: the stored copy of a file
     // that is not text, or the text itself when it is not too large.
+    function downloadable(entry, text) {
+      return Boolean(entry.name) &&
+        (STORED_FILE.test(String(entry.dataUrl || "")) || (text !== null && text.length <= MAX_DOWNLOAD_CHARS));
+    }
+
     function downloadAddress(entry, text) {
-      if (!entry.name) return "";
+      if (!downloadable(entry, text)) return "";
       if (STORED_FILE.test(String(entry.dataUrl || ""))) return entry.dataUrl;
-      if (text === null || text.length > MAX_DOWNLOAD_CHARS) return "";
-      const encoded = base64Utf8(text);
+      // An image that only lived in the page (blob:, a Canvas document's) is
+      // its description in the saved file: its address would lead nowhere.
+      const saved = text.replace(/!\[([^\]\n]*)\]\(\s*<?blob:[^)\s>]*>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/gi,
+        (_match, alt) => (alt.trim() ? `[image: ${alt.trim()}]` : "[image]"));
+      const encoded = base64Utf8(saved);
       return encoded ? `data:application/octet-stream;base64,${encoded}` : "";
     }
 
@@ -610,15 +648,17 @@
     function documentRenderer() {
       if (!documentMd) {
         documentMd = markdownit({ html: false, linkify: false, typographer: false });
+        // A blob: image of the page (a Canvas document's) is shown from the
+        // copy the export stored, else by its description.
         documentMd.validateLink = (url) => {
           const value = String(url || "").trim();
-          return SAFE_LINK.test(value) || SAFE_IMAGE.test(value);
+          return SAFE_LINK.test(value) || SAFE_IMAGE.test(value) || /^blob:/i.test(value);
         };
         const renderToken = (list, index, options, _env, self) => self.renderToken(list, index, options);
         const linkOpen = documentMd.renderer.rules.link_open || renderToken;
         documentMd.renderer.rules.link_open = (list, index, options, env, self) => {
           const href = String(list[index].attrGet("href") || "");
-          if (/^(?:data:|#)/i.test(href)) {
+          if (/^(?:data:|#|blob:)/i.test(href)) {
             list[index].attrs = (list[index].attrs || []).filter(([name]) => name !== "href");
           }
           list[index].attrSet("rel", "noopener noreferrer");
@@ -628,8 +668,18 @@
           return linkOpen(list, index, options, env, self);
         };
         documentMd.renderer.rules.image = (list, index, options, env, self) => {
-          list[index].attrSet("alt", self.renderInlineAsText(list[index].children, options, env));
-          list[index].attrSet("loading", "lazy");
+          const token = list[index];
+          const alt = self.renderInlineAsText(token.children, options, env);
+          const stored = storedImage(token.attrGet("src"), (url) => documentMd.normalizeLink(url));
+          if (stored) {
+            token.attrSet("src", stored.dataUrl);
+            if (Number(stored.width) > 0) token.attrSet("width", String(Math.round(stored.width)));
+            if (Number(stored.height) > 0) token.attrSet("height", String(Math.round(stored.height)));
+          } else if (!SAFE_IMAGE.test(String(token.attrGet("src") || ""))) {
+            return escapeHtml(alt ? `[image: ${alt}]` : "[image]");
+          }
+          token.attrSet("alt", alt);
+          token.attrSet("loading", "lazy");
           return self.renderToken(list, index, options);
         };
         const heading = (list, index, options, _env, self) => {
@@ -786,6 +836,12 @@
     if (characters < 1024) return `${characters} characters`;
     if (characters < 1024 * 1024) return `${Math.round(characters / 1024)} KB`;
     return `${(characters / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} bytes`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
   // UTF-8 text as base64, in the browser and in Node alike.

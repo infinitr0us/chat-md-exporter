@@ -23,7 +23,7 @@ function loadContentScript(t, html, options, extract) {
     },
   };
   dom.window.eval(CONTENT_SOURCE);
-  assert.equal(dom.window.ChatMarkdownExporterContent.__version, 10);
+  assert.equal(dom.window.ChatMarkdownExporterContent.__version, 13);
   return dom;
 }
 
@@ -137,6 +137,8 @@ test("picturing a visual puts every scrolled ancestor back and sends the visual'
   const capture = messages.find((message) => message.kind === "capture-visual");
   // The message was built in the page's realm.
   assert.deepEqual(JSON.parse(JSON.stringify(capture.rect)), { left: 100, top: 200, width: 600, height: 300 });
+  // The worker pictures only while the tab still shows this page (Codex review 2026-12-03).
+  assert.equal(capture.page, "https://chatgpt.com/c/pictures");
   assert.deepEqual(offsets, { outer: { left: 0, top: 0 }, thread: { left: 0, top: 900 } });
   assert.deepEqual(restored.map(({ id, behavior }) => `${id}:${behavior}`).sort(), ["outer:instant", "thread:instant"]);
   assert.match(result.content, /<img class="visual-picture" src="data:image\/png;base64,iVBORw0KGgo="/);
@@ -302,8 +304,8 @@ test("the whole export is kept under the message limit by leaving out the larges
   };
   dom.window.eval(CONTENT_SOURCE);
   const result = await dom.window.ChatMarkdownExporterContent.exportCurrentConversation({ format: "html" });
-  // The last render adds the size warning to the saved page.
-  assert.deepEqual(kept, ["a,b,c", "a", "a"]);
+  // Each render carries the size warning, so the page measured is the page saved.
+  assert.deepEqual(kept, ["a,b,c", "a"]);
   assert.ok(result.content.length < 56 * MB);
   assert.ok(result.warnings.some((warning) => /^2 pictures were left out/.test(warning)), result.warnings.join("\n"));
 });

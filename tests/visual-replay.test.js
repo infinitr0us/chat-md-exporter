@@ -365,6 +365,21 @@ test("remoteImports takes import specifiers and import maps, not every address i
   ]);
 });
 
+// Codex re-check 2026-12-03: a page's own module that the export linked in
+// (an import map entry with a data: address) still names what it loads from
+// the web.
+test("remoteImports reads the web imports of a page's own modules linked in its import map", () => {
+  const encode = (text) => Buffer.from(text, "utf8").toString("base64");
+  const chart = encode("import * as d3 from \"https://cdn.jsdelivr.net/npm/d3@7/+esm\";\nexport const size = 2; // ü");
+  const map = JSON.stringify({ imports: {
+    "cmx-file/js/chart.js": `data:text/javascript;base64,${chart}`,
+    "cmx-file/data.json": `data:application/json;base64,${encode("{\"url\": \"https://example.org/x.js\"}")}`,
+    "cmx-file/bad.js": "data:text/javascript;base64,%%%",
+  } });
+  const doc = `<script type="importmap">${map}</script><script type="module">import { size } from "cmx-file/js/chart.js";</script>`;
+  assert.deepEqual(replay.remoteImports(doc), ["https://cdn.jsdelivr.net/npm/d3@7/+esm"]);
+});
+
 test("embedLibraries saves Latin font subsets first when the budget runs short", async () => {
   const css = ["cyrillic", "greek", "latin-ext", "latin"].map((subset) => `/* ${subset} */\n@font-face{font-family:A;src:url(https://fonts.example/${subset}.woff2) format('woff2')}`).join("\n");
   const result = await replay.embedLibraries('<link rel="stylesheet" href="https://fonts.example/css">', async (url) => (url.endsWith("/css")

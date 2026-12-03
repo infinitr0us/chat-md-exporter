@@ -164,7 +164,7 @@
   const VISUAL_EDGE = "\u0003";
   // Start of a generated link; see finalizeLinkMarks.
   const LINK_MARK = "\u0007";
-  const CORE_VERSION = 15;
+  const CORE_VERSION = 18;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -215,7 +215,7 @@
     const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
     const rawMessages = options.snapshots && options.snapshots.length > 0
       ? messagesFromSnapshots(options.snapshots, site, renderOptions)
-      : adapter.listTurns(doc).flatMap((turn) => adapter.refine(turn.node, turn.role, renderOptions));
+      : shownTurns(adapter.listTurns(doc)).flatMap((turn) => adapter.refine(turn.node, turn.role, renderOptions));
 
     const filledMessages = fillUnknownRoles(rawMessages, warnings);
     const renderStats = { thinkingBlocks: 0, visuals: 0 };
@@ -223,11 +223,12 @@
     // in tests and when nothing was read.
     const supplements = options.supplements && typeof options.supplements === "object" ? options.supplements : null;
     const supplementUsage = new Map();
+    const contentBudget = { left: CONTENT_BUDGET_CHARS };
     const messages = filledMessages
       .map((message) => ({
         role: normalizeRole(message.role),
         markdown: renderMessageMarkdown(message, warnings, {
-          includeThinking, boldTurnLabels, renderStats, siteId: site.id, htmlTokens, supplements, supplementUsage,
+          includeThinking, boldTurnLabels, renderStats, siteId: site.id, htmlTokens, supplements, supplementUsage, contentBudget,
         }),
       }))
       .filter((message) => message.markdown.length > 0);
@@ -270,23 +271,49 @@
         ? `1 artifact or file is exported as its name only (with its link where it has one): ${reason}.`
         : `${count} artifacts or files are exported as their names only (with their links where they have one): ${reason}.`);
     }
+    if (renderStats.contentTooLarge > 0) {
+      const count = renderStats.contentTooLarge;
+      warnings.push(count === 1
+        ? "1 generated file is exported as its name only: it is larger than the export reads."
+        : `${count} generated files are exported as their names only: they are larger than the export reads.`);
+    }
+    if (renderStats.contentTooLong > 0) {
+      const count = renderStats.contentTooLong;
+      warnings.push(count === 1
+        ? "The content of 1 artifact or file was left out: it is more than 2 MB of text, the most the export keeps for one card."
+        : `The content of ${count} artifacts or files was left out: each is more than 2 MB of text, the most the export keeps for one card.`);
+    }
+    if (renderStats.contentFailed > 0) {
+      const count = renderStats.contentFailed;
+      warnings.push(count === 1
+        ? `1 generated file is exported as its name only: it could not be downloaded from ${site.label}.`
+        : `${count} generated files are exported as their names only: they could not be downloaded from ${site.label}.`);
+    }
+    if (renderStats.contentOmitted > 0) {
+      const count = renderStats.contentOmitted;
+      warnings.push(count === 1
+        ? "The content of 1 artifact or file was left out: the export's limit for the content of artifacts and files was reached."
+        : `The content of ${count} artifacts or files was left out: the export's limit for the content of artifacts and files was reached.`);
+    }
 
     // ChatGPT's 2026-10 layout has no stop-button test id; a reply being written
     // is a turn whose state is in_progress (the Stop label is localized).
-    if (queryOne(doc, "[data-is-streaming='true'], [data-testid='stop-button'], [data-talvt-turn-state='in_progress']")) {
+    const hiddenPage = hiddenPageTest();
+    if (queryAll(doc, "[data-is-streaming='true'], [data-testid='stop-button'], [data-talvt-turn-state='in_progress']")
+      .some((node) => hiddenPage(node) !== "inactive")) {
       warnings.push("A response was still being generated when the export ran; the last message may be incomplete.");
     }
 
     if (options.captureStats && options.captureStats.passes != null) {
       const stats = options.captureStats;
       if (stats.truncated) {
-        warnings.push("The scroll pass limit was reached before the end of the conversation — the export may be incomplete. Try exporting again.");
+        warnings.push("The scroll pass limit was reached before the end of the conversation, so the export may be incomplete. Try exporting again.");
       }
       if (stats.historyIncomplete) {
-        warnings.push("Older messages were still loading when the scan moved on — the beginning of the conversation may be missing. Try exporting again.");
+        warnings.push("Older messages were still loading when the scan moved on, so the beginning of the conversation may be missing. Try exporting again.");
       }
       if (stats.snapshotCount > 0 && stats.snapshotCount > messages.length * 2) {
-        warnings.push(`Captured ${stats.snapshotCount} message snapshots but only ${messages.length} were rendered to Markdown — some may have been filtered as empty.`);
+        warnings.push(`Captured ${stats.snapshotCount} message snapshots but only ${messages.length} were rendered to Markdown; some may have been filtered as empty.`);
       }
     }
 
@@ -379,9 +406,12 @@
   const CHATGPT_IMAGE_GALLERY_SELECTOR = "[data-testid='generated-image-gallery']";
 
   function listChatGptTurns(doc) {
-    const roleNodes = queryAll(doc, CHATGPT_ROLE_SELECTOR);
+    // A previous chat the page keeps (see shownTurns) may be in another
+    // layout; the one on screen decides.
+    const hiddenBy = hiddenPageTest();
+    const roleNodes = queryAll(doc, CHATGPT_ROLE_SELECTOR).filter((node) => hiddenBy(node) !== "inactive");
     if (roleNodes.length === 0) {
-      const rounds = listChatGptRounds(doc);
+      const rounds = listChatGptRounds(doc).filter((turn) => hiddenBy(turn.node) !== "inactive");
       if (rounds.length > 0) {
         return rounds;
       }
@@ -604,6 +634,16 @@
 
   const CLAUDE_ATTACHMENT_SELECTOR = "[data-testid='file-thumbnail']";
   const CLAUDE_ARTIFACT_SELECTOR = "[class*='group/artifact-block']";
+
+  // A file chip names the file in its heading; an image chip (2026-12) shows
+  // only a thumbnail and names it in its label, followed by the file type
+  // ("icon-128.png, PNG").
+  function claudeAttachmentName(node) {
+    const heading = queryOne(node, "h3");
+    const fromHeading = heading ? cleanInline(heading.textContent || "") : "";
+    const fromLabel = cleanInline(attr(node, "aria-label").replace(/,\s*[A-Za-z0-9]{1,8}\s*$/, ""));
+    return fromHeading || fromLabel || cleanInline(node.textContent || "") || "file";
+  }
 
   function findClaudeAssistantContentNodes(container, renderOptions = {}) {
     // Artifact cards sit beside the Markdown segments; their content lives in a
@@ -878,6 +918,7 @@
       // renderContentBlock), and which of it the conversation used so far.
       supplements: renderOptions.supplements || null,
       supplementUsage: renderOptions.supplementUsage || null,
+      contentBudget: renderOptions.contentBudget || null,
     };
     const refined = Boolean(message.nodes && message.nodes.length > 0);
     const nodes = refined ? message.nodes : [message.node];
@@ -1152,8 +1193,7 @@
       return renderParagraph(node, state);
     }
     if (matchesSelector(node, CLAUDE_ATTACHMENT_SELECTOR)) {
-      const name = cleanInline((queryOne(node, "h3") || node).textContent || "");
-      return `[Attachment: ${escapeLinkLabel(name || "file")}]\n\n`;
+      return `[Attachment: ${escapeLinkLabel(claudeAttachmentName(node))}]\n\n`;
     }
     if (matchesSelector(node, CLAUDE_ARTIFACT_SELECTOR)) {
       return renderClaudeArtifact(node);
@@ -1447,21 +1487,24 @@
   const CLAUDE_CARD_SELECTOR = "[data-testid='file-card-block'], [data-file-row-card]";
   // Text larger than this is left out of the Markdown (named, with its size).
   const MAX_CONTENT_CHARS = 2 * 1024 * 1024;
+  // All cards of an export together (the export travels as one message).
+  const CONTENT_BUDGET_CHARS = 16 * 1024 * 1024;
   const CONTENT_KIND_LABELS = { document: "document", page: "web page" };
 
   function renderClaudeCard(node, state) {
-    const opener = queryOne(node, "[data-opens-artifact]");
+    // The open button (the card's Share button opens the artifact too).
+    const opener = queryOne(node, "[data-testid='frame-card-open'][data-opens-artifact]") || queryOne(node, "[data-opens-artifact]");
     const fileOpener = queryOne(node, "[data-testid='file-card-open']");
-    const label = cleanInline(
-      attr(opener || fileOpener, "aria-label").replace(/^(?:View|Open)\s+/i, "") ||
-        ((opener || fileOpener) ? (opener || fileOpener).textContent : "") ||
-        "",
-    );
+    const button = opener || fileOpener;
+    // The name the card shows; the button's label adds a verb in the page's
+    // language ("View ..."), so it is only the fallback.
+    const label = cleanInline((button && button.textContent) || "") ||
+      cleanInline(attr(button, "aria-label").replace(/^(?:View|Open)\s+/i, ""));
     const turnKey = claudeTurnKey(node);
     if (opener) {
       const url = attr(opener, "data-opens-artifact");
-      const id = (/\/artifact\/([0-9a-f-]{36})/i.exec(url) || [])[1] || url;
-      const version = pickClaudeVersion(state, (entry) => (entry.kind === "page" || entry.kind === "document") && entry.id === id, turnKey, `artifact:${id}`);
+      const id = (/\/artifact\/([^/?#]+)/i.exec(url) || [])[1] || url;
+      const version = pickClaudeVersion(state, [(entry) => (entry.kind === "page" || entry.kind === "document") && entry.id === id], turnKey, `artifact:${id}`);
       // Without the conversation data, a document card still says it is one.
       const mark = attr(queryOne(node, "[data-artifact-mark]"), "data-artifact-mark");
       const kind = version ? version.kind : mark === "document" ? "document" : "";
@@ -1473,18 +1516,38 @@
         name: version ? (kind === "page" ? `${version.title || label || "page"}.html` : `${version.title || label || "document"}.md`) : "",
         language: version ? version.language : "",
         text: version ? version.text : null,
+        runText: version ? version.runText : undefined,
         runnable: kind === "page",
         source: "claude",
       });
     }
     // A file card: its label is the file's name without its extension; the
-    // description under it reads "<kind> · <TYPE>".
-    const key = cardNameKey(label);
-    const version = pickClaudeVersion(state, (entry) => entry.kind === "file" && cardNameKey(entry.name) === key, turnKey, `file:${key}`);
+    // description under it reads "<kind> · <TYPE>". A file matches by both
+    // (notes.csv and notes.md are two cards), by its name alone when the type
+    // is not its extension.
     const describedBy = attr(fileOpener, "aria-describedby");
     const description = describedBy ? queryAll(node, "[id]").find((element) => element.id === describedBy) : null;
     const typeLine = cleanInline((description && description.textContent) || "");
     const type = (/·\s*([A-Za-z0-9]{1,8})\s*$/.exec(typeLine) || [])[1] || "";
+    // A file of another known type is never shown under the card (only
+    // notes.md left for a "notes · CSV" card); a name written exactly as the
+    // card shows it comes before one that only matches by its letters
+    // ("a.b.md" before "ab.md" for "a.b").
+    const cardType = canonicalFileType(type);
+    const stemOf = (name) => String(name || "").replace(/\.[A-Za-z0-9]{1,8}$/, "").normalize("NFKC").toLowerCase();
+    const cardStem = (type && label.toLowerCase().endsWith(`.${type.toLowerCase()}`) ? label.slice(0, -type.length - 1) : label)
+      .normalize("NFKC").toLowerCase();
+    const named = (entry) => entry.kind === "file" && fileNameMatchesCard(entry.name, label, type);
+    const exact = (entry) => named(entry) && stemOf(entry.name) === cardStem;
+    const typed = (entry) => named(entry) && canonicalFileType(fileExtension(entry.name)) === cardType;
+    const compatible = (entry) => {
+      const own = canonicalFileType(fileExtension(entry.name));
+      return named(entry) && (!own || own === cardType || !KNOWN_FILE_TYPES.has(own) || !KNOWN_FILE_TYPES.has(cardType));
+    };
+    const tests = type
+      ? [(entry) => exact(entry) && typed(entry), typed, (entry) => exact(entry) && compatible(entry), compatible]
+      : [exact, named];
+    const version = pickClaudeVersion(state, tests, turnKey, `file:${alnumKey(label)}.${type.toLowerCase()}`);
     const name = version ? version.name : `${label || "file"}${type ? `.${type.toLowerCase()}` : ""}`;
     return renderContentBlock(state, {
       label: "Generated file",
@@ -1510,30 +1573,61 @@
     return "";
   }
 
-  // The version a card shows: the one its reply made (by the reply's prompt
-  // id), else, when the page gives no id, the next one in conversation order.
-  function pickClaudeVersion(state, matches, turnKey, usageKey) {
+  // The version a card shows: one its reply made (by the reply's prompt id),
+  // the reply's cards for the same thing taking its versions in order (a file
+  // presented twice); else, when the page gives no id, the next one in
+  // conversation order. The first test that matches anything is used.
+  function pickClaudeVersion(state, tests, turnKey, usageKey) {
     const supplements = state.supplements;
-    const versions = supplements && Array.isArray(supplements.claude) ? supplements.claude.filter(matches) : [];
+    const all = supplements && Array.isArray(supplements.claude) ? supplements.claude : [];
+    let versions = [];
+    for (const matches of tests) {
+      versions = all.filter((entry) => matches(entry) && (!turnKey || entry.turnKey === turnKey));
+      if (versions.length > 0) break;
+    }
     if (versions.length === 0) return null;
     const usage = state.supplementUsage;
-    if (turnKey) {
-      const own = versions.filter((entry) => entry.turnKey === turnKey);
-      if (own.length > 0) return own[own.length - 1];
-      return null;
-    }
-    const count = usage ? usage.get(usageKey) || 0 : 0;
-    if (usage) usage.set(usageKey, count + 1);
-    return versions[count] || null;
+    const key = `claude\u0000${turnKey}\u0000${usageKey}`;
+    const count = usage ? usage.get(key) || 0 : 0;
+    if (usage) usage.set(key, count + 1);
+    // Repeated cards of one artifact in a reply show its one version.
+    return turnKey ? versions[Math.min(count, versions.length - 1)] : versions[count] || null;
   }
 
-  // Letters and digits, lowercased, without a file extension.
-  function cardNameKey(value) {
-    return String(value || "").normalize("NFKC").toLowerCase().replace(/\.[a-z0-9]{1,8}$/i, "").replace(/[^\p{L}\p{N}]+/gu, "");
+  // Letters and digits, lowercased.
+  function alnumKey(value) {
+    return String(value || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  }
+
+  // File types a card may name, as their usual extension: a card of one of
+  // these never shows a file of another.
+  const FILE_TYPE_ALIASES = { markdown: "md", htm: "html", yml: "yaml", jpeg: "jpg", text: "txt", tif: "tiff" };
+  const KNOWN_FILE_TYPES = new Set(("md csv tsv txt json html css js mjs cjs ts tsx jsx py ipynb r sql xml yaml toml ini " +
+    "svg pdf doc docx xls xlsx ppt pptx odt ods odp rtf tex bib png jpg gif webp bmp tiff ico zip tar gz " +
+    "sh bat ps1 java c h cpp hpp cs go rs rb php swift kt lua pl m mat log").split(" "));
+
+  function canonicalFileType(type) {
+    const value = String(type || "").toLowerCase();
+    return FILE_TYPE_ALIASES[value] || value;
+  }
+
+  function fileExtension(name) {
+    return ((/\.([A-Za-z0-9]{1,8})$/.exec(String(name || "")) || [])[1] || "").toLowerCase();
+  }
+
+  // A file card's label is the file's name without its extension
+  // ("app.config" for app.config.json), sometimes with it.
+  function fileNameMatchesCard(name, label, type) {
+    const key = alnumKey(type && label.toLowerCase().endsWith(`.${type.toLowerCase()}`) ? label.slice(0, -type.length - 1) : label);
+    if (!key) return false;
+    const stem = String(name || "").replace(/\.[A-Za-z0-9]{1,8}$/, "");
+    return alnumKey(stem) === key || alnumKey(name) === key;
   }
 
   // ChatGPT: a file card in a reply, with the file's content when the export
-  // could read it (by the reply's message id and the file's name).
+  // could read it: the file of that name the reply's message linked (a card
+  // shown twice shows it twice), never another message's; by name alone only
+  // when the page gives no message id.
   function renderChatGptGeneratedFile(node, state, name) {
     const files = state.supplements && Array.isArray(state.supplements.chatgptFiles) ? state.supplements.chatgptFiles : null;
     let file = null;
@@ -1541,8 +1635,8 @@
       const usage = state.supplementUsage;
       const messageId = visualMessageId(node);
       const used = (entry) => usage && usage.get(entry) === true;
-      file = (messageId && files.find((entry) => entry.messageId === messageId && entry.name === name && !used(entry))) ||
-        files.find((entry) => entry.name === name && !used(entry)) || null;
+      const named = files.filter((entry) => entry.name === name && (!messageId || entry.messageId === messageId));
+      file = named.find((entry) => !used(entry)) || (messageId && named.length > 0 ? named[named.length - 1] : null);
       if (file && usage) usage.set(file, true);
     }
     return renderContentBlock(state, {
@@ -1555,10 +1649,53 @@
       text: file && typeof file.text === "string" ? file.text : null,
       dataUrl: file && typeof file.dataUrl === "string" ? file.dataUrl : "",
       size: file && Number.isFinite(file.size) ? file.size : 0,
+      // Why the content is missing, when the content script says (its
+      // size, in bytes, or a download that failed).
+      tooLargeBytes: file && Number.isFinite(file.tooLarge) && file.tooLarge > 0 ? file.tooLarge : 0,
+      // The size is only a lower bound (the download stopped at the limit).
+      tooLargeAtLeast: Boolean(file && file.tooLargeAtLeast),
+      // Past the budget for stored files (all files together).
+      overBudget: Boolean(file && file.overBudget),
+      failed: Boolean(file && file.failed),
       binary: Boolean(file && file.binary),
       runnable: false,
       source: "chatgpt",
     });
+  }
+
+  // Whether a page (or a part of it) shows a card whose content needs the
+  // site's conversation data: Claude's artifact and file cards, ChatGPT's
+  // generated-file cards and map widgets. src/content-script.js asks before
+  // reading the data, so a conversation without them waits for no request.
+  function hasContentCards(root, siteId) {
+    if (!root || typeof root.querySelector !== "function") return false;
+    const self = root.nodeType === ELEMENT_NODE ? [root] : [];
+    // Not the cards of a conversation the page keeps for going back (see
+    // shownTurns); a card merely hidden inside this one is still exported.
+    const hiddenBy = hiddenPageTest();
+    const find = (selector) => [...self.filter((node) => matchesSelector(node, selector)), ...queryAll(root, selector)]
+      .filter((node) => hiddenBy(node) !== "inactive");
+    if (siteId === "claude") {
+      return find(CLAUDE_CARD_SELECTOR).length > 0;
+    }
+    if (siteId === "chatgpt") {
+      if (find(CHATGPT_MAP_SELECTOR).length > 0) return true;
+      // A file the user uploaded is shown as a card too; only a reply's are generated.
+      return find("button[aria-label]").some((button) => button.parentElement && !inChatGptUserTurn(button) &&
+        Boolean(chatGptFileCardName(button.parentElement)));
+    }
+    return false;
+  }
+
+  // Inside a prompt: the older layout's role, or the newer one's user unit.
+  function inChatGptUserTurn(node) {
+    for (let current = node; current && current.nodeType === ELEMENT_NODE; current = current.parentElement) {
+      if (attr(current, "data-message-author-role") === "user" || attr(current, "data-turn") === "user" ||
+        /:user$/.test(attr(current, "data-chatgpt-search-unit-key"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Gemini: a Canvas document chip holds the whole document in its editor.
@@ -1593,6 +1730,8 @@
       ...state,
       codeBlocks: [],
       htmlTokens: null,
+      // The HTML export stores the document's images like the reply's.
+      detachedImages: state.htmlTokens && Array.isArray(state.htmlTokens.images) ? state.htmlTokens.images : null,
       preserveWhitespace: false,
       userTurn: false,
       inTable: false,
@@ -1610,14 +1749,41 @@
   function renderContentBlock(state, block) {
     const stats = state.renderStats;
     const known = typeof block.text === "string";
-    if (!known && !block.dataUrl && !block.binary) {
+    // Why there is no content, when the content script says: a file larger
+    // than it reads (in bytes), a download that failed.
+    const tooLargeBytes = !known && Number.isFinite(block.tooLargeBytes) && block.tooLargeBytes > 0 ? block.tooLargeBytes : 0;
+    const failed = !known && !tooLargeBytes && Boolean(block.failed);
+    const overBudget = !known && !tooLargeBytes && !failed && Boolean(block.overBudget);
+    if (tooLargeBytes) {
+      stats.contentTooLarge = (stats.contentTooLarge || 0) + 1;
+    } else if (overBudget) {
+      stats.contentOmitted = (stats.contentOmitted || 0) + 1;
+    } else if (failed) {
+      stats.contentFailed = (stats.contentFailed || 0) + 1;
+    } else if (!known && !block.dataUrl && !block.binary) {
       stats.contentMissing = (stats.contentMissing || 0) + 1;
       if (block.source) {
         stats.contentMissingBySite = stats.contentMissingBySite || {};
         stats.contentMissingBySite[block.source] = (stats.contentMissingBySite[block.source] || 0) + 1;
       }
     }
-    const text = known && block.text.length <= MAX_CONTENT_CHARS ? block.text : null;
+    let text = known && block.text.length <= MAX_CONTENT_CHARS ? block.text : null;
+    if (known && text === null) {
+      stats.contentTooLong = (stats.contentTooLong || 0) + 1;
+    }
+    // All cards' content together stays within a budget, so that the export
+    // still fits in one file (Chrome's message size limit).
+    let omitted = overBudget;
+    const budget = state.contentBudget;
+    if (text !== null && budget) {
+      if (text.length > budget.left) {
+        text = null;
+        omitted = true;
+        stats.contentOmitted = (stats.contentOmitted || 0) + 1;
+      } else {
+        budget.left -= text.length;
+      }
+    }
     if (state.htmlTokens) {
       const token = htmlToken(state, {
         type: "content",
@@ -1628,10 +1794,17 @@
         name: cleanInline(block.name || ""),
         language: block.language || "",
         text,
-        tooLarge: known && text === null ? block.text.length : 0,
+        tooLarge: known && text === null && !omitted ? block.text.length : 0,
+        tooLargeBytes,
+        tooLargeAtLeast: Boolean(tooLargeBytes && block.tooLargeAtLeast),
+        failed,
+        omitted,
         dataUrl: block.dataUrl || "",
         binary: Boolean(block.binary),
         runnable: Boolean(block.runnable && text),
+        // The page as it runs when that differs from its text (its modules
+        // linked in, src/site-content.js inlinePageAssets).
+        runText: block.runnable && text && typeof block.runText === "string" ? block.runText : "",
         // The page's interactive version of a web page artifact, by key.
         key: block.runnable && text ? `content-${state.htmlTokens.items.length}` : "",
       });
@@ -1641,9 +1814,15 @@
     const title = `${block.label}: ${visualLabelText(block.title || "untitled")}${kind}`;
     const label = block.url ? `[${title}](${formatLinkDestination(block.url)})` : `[${title}]`;
     if (text === null) {
-      const note = known
-        ? `\n\n(Content not included: ${formatSize(block.text.length)} of text.)`
-        : "";
+      const note = omitted
+        ? "\n\n(Content not included: the export's limit for the content of artifacts and files was reached.)"
+        : known
+          ? `\n\n(Content not included: ${formatSize(block.text.length)} of text.)`
+          : tooLargeBytes
+            ? `\n\n(Content not included: the file is ${block.tooLargeAtLeast ? "more than " : ""}${formatBytes(tooLargeBytes)}, larger than the export reads.)`
+            : failed
+              ? "\n\n(Content not included: the file could not be downloaded from the site.)"
+              : "";
       return `\n\n${label}${note}\n\n`;
     }
     // Windows line ends (a CSV file) would leave a carriage return on each line.
@@ -1664,44 +1843,65 @@
     return `${(characters / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} bytes`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
   // ChatGPT's map widget (genui map_widget_v2): a map drawn on a canvas with a
   // marker per place. The places are its content: the markers' names, with
   // their addresses from the conversation data when the export read it.
   const CHATGPT_MAP_SELECTOR = "[data-testid='businesses-map-widget']";
 
+  // A marker is the element with the place's coordinates; its name is its
+  // label (or its button's). Other text in the widget (the usage hint "Use two
+  // fingers to move the map", in the reader's language) is not a place.
   function describeChatGptMap(node) {
     const names = uniqueStrings(
-      queryAll(node, "*")
-        .filter((element) => element.children.length === 0 && !matchesSelector(element, "canvas, button, [role='button']"))
-        .map((element) => cleanInline(element.textContent || ""))
-        // A marker's name; the emoji icon beside it and the map's usage hints
-        // ("Use two fingers to move the map") are not places.
-        .filter((text) => text && /[\p{L}\p{N}]/u.test(text) && !/^use\s.+\bmap\b/i.test(text) && text.length <= 120),
+      queryAll(node, "[data-map-marker-longitude], [data-map-marker-latitude]")
+        .map((marker) => {
+          const label = queryOne(marker, "[data-map-label-blocker]");
+          const button = queryOne(marker, "button[aria-label], [role='button'][aria-label]");
+          return cleanInline((label && label.textContent) || attr(button, "aria-label") || attr(marker, "aria-label") || "");
+        })
+        .filter((text) => text && /[\p{L}\p{N}]/u.test(text) && text.length <= 120),
     );
     return { title: "Map", kind: "map", details: [{ places: names }], block: true };
   }
 
+  // Each map widget takes one map of the data: of its message, the first one
+  // not taken yet that has a place the page shows (the next in order when the
+  // page drew no names).
   function renderMapPlaces(names, state, node) {
     const maps = state.supplements && Array.isArray(state.supplements.chatgptMaps) ? state.supplements.chatgptMaps : [];
     const messageId = node ? visualMessageId(node) : "";
-    const known = maps.filter((map) => !messageId || map.messageId === messageId)
-      .flatMap((map) => map.points || []);
+    const usage = state.supplementUsage;
+    const unused = maps.filter((map) => (!messageId || map.messageId === messageId) && !(usage && usage.get(map)));
+    const shows = (map) => (map.points || []).some((point) => names.includes(cleanInline(point.name || "")));
+    const map = (names.length > 0 ? unused.find(shows) : unused[0]) || null;
+    if (map && usage) usage.set(map, true);
+    const known = map ? (map.points || []).filter((point) => cleanInline(point.name || "")) : [];
     const lines = [];
     const listed = new Set();
+    const add = (line) => {
+      if (!lines.includes(line)) lines.push(line);
+    };
+    const place = (point) => {
+      listed.add(point);
+      const name = cleanInline(point.name);
+      add(point.address ? `${name}: ${cleanInline(point.address)}` : name);
+    };
+    // A name the page drew: every place of that name (the branches of one
+    // business are drawn alike).
     for (const name of names) {
-      const point = known.find((entry) => cleanInline(entry.name) === name);
-      lines.push(point && point.address ? `${name}: ${cleanInline(point.address)}` : name);
-      listed.add(name);
+      const points = known.filter((point) => cleanInline(point.name) === name);
+      if (points.length === 0) add(name);
+      points.forEach(place);
     }
-    // A map whose markers the page did not draw: the places the data has.
-    if (names.length === 0) {
-      for (const point of known) {
-        const name = cleanInline(point.name || "");
-        if (!name || listed.has(name)) continue;
-        lines.push(point.address ? `${name}: ${cleanInline(point.address)}` : name);
-        listed.add(name);
-      }
-    }
+    // The places the data has that the page did not draw (all of them when it
+    // drew no markers).
+    known.filter((point) => !listed.has(point)).forEach(place);
     return lines.map((line) => `- ${escapeMarkdownText(line, () => true)}`).join("\n");
   }
 
@@ -2816,14 +3016,23 @@
     const title = cleanInline(attr(node, "title"));
     // The HTML export stores each image in the file when it can read it
     // (src/content-script.js); it collects their addresses here.
-    if (src && state.htmlTokens && Array.isArray(state.htmlTokens.images) && !state.htmlTokens.images.includes(src)) {
-      state.htmlTokens.images.push(src);
+    // A document rendered on its own (a Canvas document) collects them for
+    // the export it is part of (detachedImages).
+    const images = state.htmlTokens && Array.isArray(state.htmlTokens.images) ? state.htmlTokens.images
+      : Array.isArray(state.detachedImages) ? state.detachedImages : null;
+    if (src && images && !images.includes(src)) {
+      images.push(src);
     }
     // blob: URLs die with the page session, so a link to one is useless in an
     // export; keep the alt text as a placeholder instead. The HTML export shows
     // the image when it stored it, else the same placeholder.
     if (src && /^blob:/i.test(src) && state.htmlTokens) {
       return htmlToken(state, { type: "image", src, alt, title, placeholder: alt ? `[image: ${alt}]` : "[image]" });
+    }
+    // In a document of the HTML export, the export shows the copy it stored
+    // (by this address) or the description.
+    if (src && /^blob:/i.test(src) && Array.isArray(state.detachedImages)) {
+      return `![${escapeLinkLabel(alt || "image")}](${formatLinkDestination(src)})`;
     }
     if (!src || /^blob:/i.test(src)) {
       return alt ? `[image: ${escapeLinkLabel(alt)}]` : src ? "[image]" : "";
@@ -3238,7 +3447,64 @@
       return [];
     }
     const adapter = SITE_ADAPTERS[site.id] || SITE_ADAPTERS.chatgpt;
-    return adapter.listTurns(doc);
+    return shownTurns(adapter.listTurns(doc));
+  }
+
+  // A single-page site may keep the conversation it showed before mounted but
+  // hidden, so that going back is instant (ChatGPT, 2026-12: the previous page
+  // stays under an ancestor with an inline "display: none !important", in a
+  // page marked data-app-shell-active-page="false"). Its turns are not part of
+  // the conversation on screen. Only attributes and inline styles are read (no
+  // layout), so the check is cheap on every collector pass and works without
+  // a renderer. A turn hidden by an inline style is dropped only when others
+  // are shown, in case a site hides the whole conversation for a moment.
+  const INACTIVE_PAGE_SELECTOR = "[data-app-shell-active-page='false']";
+
+  // A test of a node and its ancestors: "inactive" (a page kept for going
+  // back), else "hidden" (an inline display: none), else null. Each element is
+  // read once per test, so a pass over all turns stays linear.
+  // An element's own style attribute hides it: the declaration that wins
+  // ("display: none; display: block" shows it), as the browser parsed it.
+  function inlineDisplayNone(element) {
+    const style = element.style;
+    if (style && typeof style.display === "string") return style.display.trim().toLowerCase() === "none";
+    const declarations = [...attr(element, "style").matchAll(/(?:^|;)\s*display\s*:\s*([^;!]+)(!\s*important)?/gi)];
+    const important = declarations.filter((match) => match[2]);
+    const winner = (important.length > 0 ? important : declarations).pop();
+    return Boolean(winner) && winner[1].trim().toLowerCase() === "none";
+  }
+
+  function hiddenPageTest() {
+    const memo = new Map();
+    const own = (element) => (matchesSelector(element, INACTIVE_PAGE_SELECTOR) ? "inactive"
+      : inlineDisplayNone(element) ? "hidden" : null);
+    const stronger = (a, b) => (a === "inactive" || b === "inactive" ? "inactive" : a || b || null);
+    return (node) => {
+      const path = [];
+      let found = null;
+      for (let element = node; element && element.nodeType === ELEMENT_NODE; element = element.parentElement) {
+        if (memo.has(element)) {
+          found = memo.get(element);
+          break;
+        }
+        path.push(element);
+      }
+      for (let index = path.length - 1; index >= 0; index -= 1) {
+        found = stronger(found, own(path[index]));
+        memo.set(path[index], found);
+      }
+      return found;
+    };
+  }
+
+  function shownTurns(turns) {
+    if (!Array.isArray(turns) || turns.length === 0) {
+      return turns;
+    }
+    const hiddenBy = hiddenPageTest();
+    const active = turns.filter((turn) => !turn || !turn.node || hiddenBy(turn.node) !== "inactive");
+    const shown = active.filter((turn) => !turn || !turn.node || !hiddenBy(turn.node));
+    return shown.length > 0 ? shown : active;
   }
 
   function stableSignature(node, prefix) {
@@ -3362,14 +3628,15 @@
     // Display wrappers around formulas whose source is an annotation (Claude,
     // DeepSeek, ChatGPT): a wrapper added later turns $…$ into a $$ block.
     const displayWrappers = withRoot(".katex-display, .math-display, .display-math, .math-block").length;
-    // Upload cards whose exported name comes from an attribute (Gemini).
-    const files = withRoot("[data-test-id='file-name'], [data-test-id='uploaded-file'] [aria-label]")
+    // Upload cards whose exported name comes from an attribute (Gemini; a
+    // Claude image chip's label).
+    const files = withRoot("[data-test-id='file-name'], [data-test-id='uploaded-file'] [aria-label], [data-testid='file-thumbnail']")
       .map((element) => [attr(element, "title"), attr(element, "aria-label")].join("\u0000"))
       .join("\u0001");
     // A visual (a frame, a canvas, a drawing, a site's visual block) can mount,
     // become visible or get its label after the reply's text has settled. One
     // record per element, so an untitled frame still counts.
-    const visuals = withRoot(`iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
+    const visuals = withRoot(`iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${CHATGPT_MAP_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
       .map((element) => [
         element.localName, attr(element, "title"), attr(element, "aria-label"), attr(element, "aria-labelledby"),
         element.hasAttribute("hidden") ? "hidden" : "", attr(element, "aria-hidden"),
@@ -3407,7 +3674,30 @@
     let reversed = isReversedScroller(win, scroller) === true;
     const scrollRange = () => Math.max(0, Number(scroller.scrollHeight || 0) - Number(scroller.clientHeight || 0));
     const position = () => Number(scroller.scrollTop || 0) + (reversed ? scrollRange() : 0);
-    const moveTo = (offset) => scrollTo(win, scroller, reversed ? offset - scrollRange() : offset);
+    // options.shouldStop() true (the tab opened another conversation): the
+    // scan stops before it scrolls or reads again, and leaves the scroll
+    // position alone, since the page is no longer the one it read.
+    const shouldStop = typeof options.shouldStop === "function" ? options.shouldStop : null;
+    let stopped = false;
+    const askedToStop = () => {
+      try {
+        return Boolean(shouldStop && shouldStop());
+      } catch (_error) {
+        return false;
+      }
+    };
+    const stopIfAsked = () => {
+      if (!stopped) {
+        stopped = askedToStop();
+      }
+      if (stopped) {
+        throw new Error("The conversation scan was stopped.");
+      }
+    };
+    const moveTo = (offset) => {
+      stopIfAsked();
+      scrollTo(win, scroller, reversed ? offset - scrollRange() : offset);
+    };
     // A responsive layout can switch the scroller to or from column-reverse while
     // the scan runs; positions read the old way are then meaningless.
     const directionChanged = () => {
@@ -3613,6 +3903,7 @@
     };
 
     const capture = (direction = "down") => {
+      stopIfAsked();
       requestPageSourceRefresh(doc);
       const turns = listConversationTurns(doc).filter(
         (turn) => turn.signature && turn.node && typeof turn.node.cloneNode === "function",
@@ -3682,6 +3973,7 @@
       // view while it is taken.
       report(passes, "visuals");
       for (const [key, item] of [...pendingVisuals]) {
+        stopIfAsked();
         pendingVisuals.delete(key);
         // A visual unmounted or recycled since (a virtualized list) is queued
         // again when its turn is captured again.
@@ -3696,6 +3988,7 @@
         } catch (_error) {
           picture = null;
         }
+        stopIfAsked();
         if (picture && typeof picture === "object" && typeof picture.dataUrl === "string" && stillShows(key, item)) {
           // The description goes with the picture, so the export can check that
           // the box it lands in is this visual's.
@@ -3707,6 +4000,7 @@
       if (moved) {
         moveTo(resume);
         await waitForQuietDom(doc, win, delayMs);
+        stopIfAsked();
       }
     };
 
@@ -3913,8 +4207,10 @@
 
       return { snapshots, stats, ...(captureVisual ? { pictures } : {}) };
     } finally {
-      // Always put the user's scroll position back, even when capture fails midway.
-      if (options.restorePosition) {
+      // Always put the user's scroll position back, even when capture fails
+      // midway; not on another conversation's page, which the scan may only
+      // notice here (it opened during the last wait).
+      if (options.restorePosition && !stopped && !askedToStop()) {
         scrollTo(win, scroller, originalScrollTop);
       }
     }
@@ -4284,7 +4580,7 @@
 
   // The outermost exported visuals inside a turn, in document order.
   function findExportedVisuals(root) {
-    const candidates = queryAll(root, `iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
+    const candidates = queryAll(root, `iframe, canvas, svg, ${CLAUDE_APP_ROW_SELECTOR}, ${CHATGPT_MODULE_SELECTOR}, ${CHATGPT_CHART_SELECTOR}, ${CHATGPT_MAP_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)
       .filter(isExportedVisual);
     return candidates.filter((node) => !candidates.some((other) => other !== node && contains(other, node)));
   }
@@ -4354,6 +4650,10 @@
     }
     if (matchesSelector(node, `${CLAUDE_APP_ROW_SELECTOR}, ${GEMINI_CANVAS_SELECTOR}`)) {
       return queryOne(node, "iframe");
+    }
+    // A map: the map and its markers, without the widget's buttons.
+    if (matchesSelector(node, CHATGPT_MAP_SELECTOR)) {
+      return queryOne(node, "[data-testid='chatgpt-map-canvas']") || node;
     }
     return node;
   }
@@ -4633,6 +4933,7 @@
     createFilename,
     detectSite,
     extractConversation,
+    hasContentCards,
     listConversationTurns,
     serializeMarkdown,
     visualPictureElement,

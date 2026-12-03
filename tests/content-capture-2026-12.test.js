@@ -219,8 +219,27 @@ test("Claude: a Claude Docs document is rebuilt from its skeleton and the edits 
 test("Markdown blocks: a list stays one block, headings and fenced code stand apart", () => {
   const { splitMarkdownBlocks } = siteContent.__internals;
   assert.deepEqual(splitMarkdownBlocks("# T\ntext\n\n- a\n- b\n\n  more\n\n```\nx\n\ny\n```\nafter"), [
-    "# T", "text", "- a\n- b\n\n  more", "```\nx\n\ny\n```\nafter",
+    "# T", "text", "- a\n- b\n\n  more", "```\nx\n\ny\n```", "after",
   ]);
+  // Without blank lines: a list or a fence begins right after a paragraph
+  // (reviews 2026-12-03); a plain line right after an item belongs to it.
+  assert.deepEqual(splitMarkdownBlocks("Intro\n- a\n- b\nlazy"), ["Intro", "- a\n- b\nlazy"]);
+  assert.deepEqual(splitMarkdownBlocks("Intro:\n```js\nx\n```\nAfter"), ["Intro:", "```js\nx\n```", "After"]);
+  // A number list after a bullet list is another list; a number other than 1
+  // does not end a paragraph.
+  assert.deepEqual(splitMarkdownBlocks("- a\n- b\n\n1. c\n2. d"), ["- a\n- b", "1. c\n2. d"]);
+  assert.deepEqual(splitMarkdownBlocks("In 2026\n7. is a number"), ["In 2026\n7. is a number"]);
+  // "```code``` here" is a code span, not a fence that swallows the rest.
+  assert.deepEqual(splitMarkdownBlocks("```code``` here\n\nNext"), ["```code``` here", "Next"]);
+  // Nested items and code inside an item stay with the list.
+  assert.deepEqual(splitMarkdownBlocks("- a\n  - b\n  ```\n  x\n  ```\n- c\n\nEnd"), ["- a\n  - b\n  ```\n  x\n  ```\n- c", "End"]);
+});
+
+test("site data: a code span with triple backticks hides nothing after it", () => {
+  const { withoutFencedCode, genuiObjects } = siteContent.__internals;
+  const text = "```code``` here\n[x](sandbox:/mnt/data/a.csv)";
+  assert.equal(withoutFencedCode(text), text);
+  assert.deepEqual(genuiObjects("```x``` genui{\"a\":1}\n```\ngenui{\"b\":2}\n```\n`genui{\"c\":3}` genui{\"d\":4}"), [{ a: 1 }, { d: 4 }]);
 });
 
 test("file types: a language for the code block, and text told from binary", () => {
