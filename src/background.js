@@ -15,7 +15,7 @@
 // conflicts with download managers such as IDM
 // (updates/2026-09-20-idm-download-warning-investigation.md).
 
-const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js"];
+const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js", "src/site-content.js"];
 const CONTENT_FILE = "src/content-script.js";
 // Runs in the page's own context (world "MAIN"): copies math sources that only the
 // page's components hold (Kimi) onto the formula elements. See the file header.
@@ -37,11 +37,13 @@ const DOWNLOAD_OUTCOME_TIMEOUT_MS = 4 * 60 * 1000;
 // Must match CORE_VERSION in src/exporter-core.js (scripts/check-extension.js
 // asserts this). Used to skip re-parsing the large core on repeat exports while
 // still replacing a stale copy an older extension version left in an open tab.
-const EXPECTED_CORE_VERSION = 14;
+const EXPECTED_CORE_VERSION = 15;
 // Must match HTML_EXPORT_VERSION in src/html-export.js (checked the same way).
-const EXPECTED_HTML_EXPORT_VERSION = 3;
+const EXPECTED_HTML_EXPORT_VERSION = 4;
 // Must match REPLAY_VERSION in src/visual-replay.js (checked the same way).
 const EXPECTED_REPLAY_VERSION = 3;
+// Must match SITE_CONTENT_VERSION in src/site-content.js (checked the same way).
+const EXPECTED_SITE_CONTENT_VERSION = 1;
 
 const pendingFilenames = new Map();
 const downloadUrls = new Map();
@@ -487,12 +489,13 @@ function bytesToBase64(bytes) {
 async function ensureScriptsInjected(tabId, format = "markdown") {
   const [probe] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (expectedVersion, expectedHtmlVersion, expectedReplayVersion) => {
+    func: (expectedVersion, expectedHtmlVersion, expectedReplayVersion, expectedSiteContentVersion) => {
       const core = window.ChatMarkdownExporter;
+      const siteContent = window.ChatMarkdownExporterSiteContent;
       const html = window.ChatMarkdownExporterHtml;
       const replay = window.ChatMarkdownExporterReplay;
       return {
-        core: Boolean(core && core.__version === expectedVersion),
+        core: Boolean(core && core.__version === expectedVersion && siteContent && siteContent.__version === expectedSiteContentVersion),
         html: Boolean(
           html && html.__version === expectedHtmlVersion &&
           replay && replay.__version === expectedReplayVersion &&
@@ -500,7 +503,7 @@ async function ensureScriptsInjected(tabId, format = "markdown") {
         ),
       };
     },
-    args: [EXPECTED_CORE_VERSION, EXPECTED_HTML_EXPORT_VERSION, EXPECTED_REPLAY_VERSION],
+    args: [EXPECTED_CORE_VERSION, EXPECTED_HTML_EXPORT_VERSION, EXPECTED_REPLAY_VERSION, EXPECTED_SITE_CONTENT_VERSION],
   });
   const loaded = (probe && probe.result) || {};
   if (!loaded.core) {

@@ -30,6 +30,10 @@
       setStatus(`Taking pictures of the visuals: ${visualsPictured || 0} so far. Keep this tab in view.`);
     } else if (phase === "replays") {
       setStatus("Reading the interactive versions of the visuals.");
+    } else if (phase === "content") {
+      setStatus("Reading the conversation's artifacts and files.");
+    } else if (phase === "images") {
+      setStatus("Saving the images in the file. Keep this tab in view.");
     } else if (phase === "finalize") {
       setStatus(`Finalizing — captured ${snapshotCount} message${snapshotCount === 1 ? "" : "s"}.`);
     } else {

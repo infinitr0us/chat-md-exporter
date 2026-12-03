@@ -23,7 +23,7 @@ function loadContentScript(t, html, options, extract) {
     },
   };
   dom.window.eval(CONTENT_SOURCE);
-  assert.equal(dom.window.ChatMarkdownExporterContent.__version, 9);
+  assert.equal(dom.window.ChatMarkdownExporterContent.__version, 10);
   return dom;
 }
 

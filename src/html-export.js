@@ -34,8 +34,13 @@
 
   // Bump whenever this file changes, like the core's CORE_VERSION: the worker
   // re-injects a tab's stale copy when this differs (src/background.js).
-  const HTML_EXPORT_VERSION = 3;
+  const HTML_EXPORT_VERSION = 4;
   const PROMPT_EXCERPT_LENGTH = 90;
+  // A file's text is also offered for download up to this size (it is then in
+  // the page twice: shown, and as the download).
+  const MAX_DOWNLOAD_CHARS = 1024 * 1024;
+  const STORED_IMAGE = /^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]+$/i;
+  const STORED_FILE = /^data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,[A-Za-z0-9+/=]+$/i;
   const STRICT_CSP = "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'";
   // Frames inherit the page's policy (srcdoc, data: and blob: frames alike;
   // checked in Chromium 2026-12-02), so this is what a replay may do: its own
@@ -84,7 +89,7 @@
     // Interactive versions, by visual key: { poster, height, hosts, embedded,
     // note }, from src/content-script.js (poster: src/visual-replay.js).
     const replays = options.visualReplays && typeof options.visualReplays === "object" ? options.visualReplays : {};
-    const resolver = createTokenResolver(tokens, temml, pictures, replays);
+    const resolver = createTokenResolver(tokens, temml, pictures, replays, storedImages(options.images), markdownit);
     const md = createMarkdownRenderer(markdownit, tokens, resolver);
     const exportedAt = normalizeExportedAt(options.exportedAt);
     const title = String(conversation.title || "Conversation");
@@ -286,6 +291,13 @@
     md.renderer.rules.image = (list, index, options, env, self) => {
       const token = list[index];
       token.attrSet("alt", resolver.tokensAsText(self.renderInlineAsText(token.children, options, env)));
+      // The copy stored in the file, when the export could read the image.
+      const stored = resolver.storedImage(token.attrGet("src"), (url) => md.normalizeLink(url));
+      if (stored) {
+        token.attrSet("src", stored.dataUrl);
+        if (Number(stored.width) > 0) token.attrSet("width", String(Math.round(stored.width)));
+        if (Number(stored.height) > 0) token.attrSet("height", String(Math.round(stored.height)));
+      }
       token.attrSet("loading", "lazy");
       return self.renderToken(list, index, options);
     };
@@ -388,7 +400,7 @@
     return replay;
   }
 
-  function createTokenResolver(tokens, temml, pictures = {}, replays = {}) {
+  function createTokenResolver(tokens, temml, pictures = {}, replays = {}, images = new Map(), markdownit = null) {
     const prefix = tokens.prefix;
     const stats = { mathErrors: 0, replays: 0 };
     const mathCache = new Map();
@@ -496,13 +508,149 @@
       return `<span class="visual-inline" title="${note}"><span class="visual-title">${title}</span>${kind}</span>`;
     }
 
+    // The copy of an image the export stored in the file, by the address the
+    // conversation showed it at (as written, or as markdown-it normalized it).
+    let normalizedImages = null;
+    function storedImage(src, normalize) {
+      const address = String(src || "");
+      if (images.has(address)) return images.get(address);
+      if (typeof normalize !== "function" || images.size === 0) return null;
+      if (!normalizedImages) {
+        normalizedImages = new Map();
+        for (const [key, value] of images) {
+          try {
+            normalizedImages.set(normalize(key), value);
+          } catch (_error) {
+            // an address markdown-it cannot normalize is only matched as written
+          }
+        }
+      }
+      return normalizedImages.get(address) || null;
+    }
+
     function image(entry) {
       const alt = escapeAttribute(entry.alt || "image");
       const title = entry.title ? ` title="${escapeAttribute(entry.title)}"` : "";
+      const stored = storedImage(entry.src);
+      if (stored) {
+        return `<img src="${stored.dataUrl}" alt="${alt}"${title}${imageSize(stored)} loading="lazy">`;
+      }
       if (!/^(?:https?:|data:image\/)/i.test(String(entry.src || ""))) {
-        return escapeHtml(`[image: ${entry.alt || "image"}]`);
+        return escapeHtml(entry.placeholder || `[image: ${entry.alt || "image"}]`);
       }
       return `<img src="${escapeAttribute(entry.src)}" alt="${alt}"${title} loading="lazy">`;
+    }
+
+    // An artifact, a generated file or a document from the conversation (the
+    // core's "content" item): its card, with its content behind a toggle, as
+    // the site shows it in a panel beside the chat.
+    function contentBox(entry, standalone = false) {
+      const label = String(entry.label || "Content");
+      const title = String(entry.title || entry.name || "untitled");
+      const href = String(entry.url || "");
+      const linked = /^https?:/i.test(href);
+      const titleHtml = linked
+        ? `<a href="${escapeAttribute(href)}" rel="noopener noreferrer" target="_blank">${escapeHtml(title)}</a>`
+        : escapeHtml(title);
+      const kind = entry.kind ? `<span class="visual-kind">${escapeHtml(entry.kind)}</span>` : "";
+      if (!standalone) {
+        return `<span class="visual-inline attachment-inline"><span class="visual-title">${escapeHtml(label)}: ${titleHtml}</span>${kind}</span>`;
+      }
+      const head = `<span class="visual-label"><span class="attachment-label">${escapeHtml(label)}</span><span class="visual-title">${titleHtml}</span>${kind}</span>`;
+      const text = typeof entry.text === "string" ? entry.text : null;
+      const parts = [];
+      if (text !== null) {
+        const size = formatSize(text.length);
+        const runnable = entry.runnable ? replayFor(replays, entry) : null;
+        if (runnable) {
+          stats.replays += 1;
+          parts.push(replayBlock(entry, runnable, "Open the page", "page"));
+        }
+        if (entry.kind === "document" || /^(?:markdown|md)$/i.test(String(entry.language || ""))) {
+          parts.push(`<details class="attachment-body"><summary>Show the document (${size})</summary>` +
+            `<div class="attachment-document">\n${documentRenderer().render(text)}</div></details>`);
+        } else {
+          const language = String(entry.language || "");
+          const className = language ? ` class="language-${escapeAttribute(language)}"` : "";
+          const languageLabel = language ? `<div class="code-language">${escapeHtml(language)}</div>` : "";
+          parts.push(`<details class="attachment-body"><summary>${entry.runnable ? "Show the page's source" : "Show the file"} (${size})</summary>` +
+            `<div class="code-block">${languageLabel}<pre><code${className}>${escapeHtml(text)}</code></pre></div></details>`);
+        }
+      }
+      const download = downloadAddress(entry, text);
+      if (download) {
+        const name = String(entry.name || title);
+        parts.push(`<a class="attachment-download" href="${escapeAttribute(download)}" download="${escapeAttribute(name)}">Download ${escapeHtml(name)}</a>`);
+      }
+      if (text === null) {
+        const note = entry.tooLarge > 0
+          ? `Content not included: ${formatSize(entry.tooLarge)} of text.`
+          : entry.binary
+            ? (download ? "" : "Not stored: this file is not text and was too large to keep in this page.")
+            : "Not captured: the export could not read its content.";
+        if (note) parts.push(`<span class="visual-note">${escapeHtml(note)}</span>`);
+      }
+      return `<div class="visual attachment" role="group" aria-label="${escapeAttribute(`${label}: ${title}`)}">${head}${parts.join("")}</div>`;
+    }
+
+    // A file with a name can be saved from the page: the stored copy of a file
+    // that is not text, or the text itself when it is not too large.
+    function downloadAddress(entry, text) {
+      if (!entry.name) return "";
+      if (STORED_FILE.test(String(entry.dataUrl || ""))) return entry.dataUrl;
+      if (text === null || text.length > MAX_DOWNLOAD_CHARS) return "";
+      const encoded = base64Utf8(text);
+      return encoded ? `data:application/octet-stream;base64,${encoded}` : "";
+    }
+
+    // A site's own Markdown (a document, a .md file), rendered on its own:
+    // no raw HTML, links checked as in replies, its headings a level below the
+    // conversation's.
+    let documentMd = null;
+    function documentRenderer() {
+      if (!documentMd) {
+        documentMd = markdownit({ html: false, linkify: false, typographer: false });
+        documentMd.validateLink = (url) => {
+          const value = String(url || "").trim();
+          return SAFE_LINK.test(value) || SAFE_IMAGE.test(value);
+        };
+        const renderToken = (list, index, options, _env, self) => self.renderToken(list, index, options);
+        const linkOpen = documentMd.renderer.rules.link_open || renderToken;
+        documentMd.renderer.rules.link_open = (list, index, options, env, self) => {
+          const href = String(list[index].attrGet("href") || "");
+          if (/^(?:data:|#)/i.test(href)) {
+            list[index].attrs = (list[index].attrs || []).filter(([name]) => name !== "href");
+          }
+          list[index].attrSet("rel", "noopener noreferrer");
+          if (/^(?:https?:|mailto:)/i.test(href)) {
+            list[index].attrSet("target", "_blank");
+          }
+          return linkOpen(list, index, options, env, self);
+        };
+        documentMd.renderer.rules.image = (list, index, options, env, self) => {
+          list[index].attrSet("alt", self.renderInlineAsText(list[index].children, options, env));
+          list[index].attrSet("loading", "lazy");
+          return self.renderToken(list, index, options);
+        };
+        const heading = (list, index, options, _env, self) => {
+          const level = Math.min(6, Number(list[index].tag.slice(1)) + 3);
+          list[index].tag = `h${level}`;
+          return self.renderToken(list, index, options);
+        };
+        documentMd.renderer.rules.heading_open = heading;
+        documentMd.renderer.rules.heading_close = heading;
+        documentMd.renderer.rules.table_open = () => '<div class="table-wrap"><table>\n';
+        documentMd.renderer.rules.table_close = () => "</table></div>\n";
+        documentMd.renderer.rules.fence = (list, index) => {
+          const token = list[index];
+          const info = token.info ? documentMd.utils.unescapeAll(token.info).trim() : "";
+          const language = info.split(/\s+/)[0] || "";
+          const languageLabel = language ? `<div class="code-language">${escapeHtml(language)}</div>` : "";
+          const className = language ? ` class="language-${escapeAttribute(language)}"` : "";
+          return `<div class="code-block">${languageLabel}<pre><code${className}>${escapeHtml(token.content)}</code></pre></div>\n`;
+        };
+      }
+      return documentMd;
     }
 
     // A link the site made in a prompt (the core's "link" item).
@@ -532,6 +680,7 @@
         }
         if (entry.type === "visual") return visual(entry);
         if (entry.type === "image") return image(entry);
+        if (entry.type === "content") return contentBox(entry);
         if (entry.type === "link") return link(entry);
         // Code keeps its exact text (runs of spaces included).
         if (entry.type === "code") return `<code>${escapeHtml(entry.text || "")}</code>`;
@@ -554,6 +703,7 @@
         if (entry.type === "math") return entry.display ? `$$${entry.tex}$$` : `$${entry.tex}$`;
         if (entry.type === "visual") return `[${entry.title || "visual"}]`;
         if (entry.type === "image") return entry.alt || "image";
+        if (entry.type === "content") return `[${entry.label || "Content"}: ${entry.title || entry.name || "untitled"}]`;
         if (entry.type === "link") return entry.text || entry.href || "";
         if (entry.type === "code" || entry.type === "codeblock") return entry.text || "";
         return "";
@@ -570,6 +720,9 @@
       if (entry && entry.type === "visual") {
         return visual(entry, true);
       }
+      if (entry && entry.type === "content") {
+        return contentBox(entry, true);
+      }
       return null;
     }
 
@@ -578,6 +731,7 @@
       resolveInline,
       tokensAsText,
       standaloneBlock,
+      storedImage,
       // For String.split: captures the whole token, so the odd parts are tokens.
       splitPattern: new RegExp(`(${prefix}(?:${TOKEN_KEY})x)`),
     };
@@ -586,7 +740,7 @@
   // Closed at first: the frame's poster writes the visual's document only once
   // the section is open and in view (src/visual-replay.js), so a reader who
   // never opens it runs nothing and loads nothing.
-  function replayBlock(entry, replay) {
+  function replayBlock(entry, replay, summary = "Run the interactive version", subject = "visual") {
     const measured = Number(replay.height);
     const height = Math.round(Math.min(REPLAY_HEIGHT.max, Math.max(REPLAY_HEIGHT.min, measured > 0 ? measured : REPLAY_HEIGHT.fallback)));
     const hosts = Array.isArray(replay.hosts)
@@ -602,10 +756,50 @@
     }
     const note = typeof replay.note === "string" && replay.note ? ` ${replay.note}` : "";
     const title = `Interactive version: ${entry.title || "visual"}`;
-    return '<details class="visual-replay"><summary>Run the interactive version</summary>' +
+    return `<details class="visual-replay"><summary>${escapeHtml(summary)}</summary>` +
       `<div class="visual-replay-frame" style="height:${height}px">` +
       `<iframe sandbox="${REPLAY_SANDBOX}" title="${escapeAttribute(title)}" referrerpolicy="no-referrer" srcdoc="${escapeAttribute(replay.poster)}"></iframe></div>` +
-      `<span class="visual-note">${escapeHtml(`It runs the visual's own code in a frame kept apart from this page.${note}${sources}`)}</span></details>`;
+      `<span class="visual-note">${escapeHtml(`It runs the ${subject}'s own code in a frame kept apart from this page.${note}${sources}`)}</span></details>`;
+  }
+
+  // Images the export stored in the file, by the address the conversation
+  // showed them at: { dataUrl, width?, height? } (CSS pixels for a picture of
+  // the image), from src/content-script.js. Only well-formed image data.
+  function storedImages(value) {
+    const images = new Map();
+    if (!value || typeof value !== "object") return images;
+    for (const [address, entry] of Object.entries(value)) {
+      if (entry && STORED_IMAGE.test(String(entry.dataUrl || ""))) {
+        images.set(address, entry);
+      }
+    }
+    return images;
+  }
+
+  function imageSize(entry) {
+    const width = Number(entry.width) > 0 ? ` width="${Math.round(entry.width)}"` : "";
+    const height = Number(entry.height) > 0 ? ` height="${Math.round(entry.height)}"` : "";
+    return width + height;
+  }
+
+  function formatSize(characters) {
+    if (characters < 1024) return `${characters} characters`;
+    if (characters < 1024 * 1024) return `${Math.round(characters / 1024)} KB`;
+    return `${(characters / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  // UTF-8 text as base64, in the browser and in Node alike.
+  function base64Utf8(text) {
+    try {
+      const bytes = new TextEncoder().encode(String(text));
+      let binary = "";
+      for (let start = 0; start < bytes.length; start += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(start, start + 0x8000));
+      }
+      return typeof btoa === "function" ? btoa(binary) : Buffer.from(binary, "binary").toString("base64");
+    } catch (_error) {
+      return "";
+    }
   }
 
   function listText(items) {
@@ -812,6 +1006,19 @@ th { background: var(--surface); }
 .visual-replay > summary { cursor: pointer; font-size: 0.875rem; font-weight: 600; color: var(--link); }
 .visual-replay-frame { margin-top: 8px; min-height: 160px; resize: vertical; overflow: hidden; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
 .visual-replay-frame iframe { display: block; width: 100%; height: 100%; border: 0; }
+.attachment { border-style: solid; }
+.attachment-label { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.attachment-body { margin-top: 8px; }
+.attachment-body > summary { cursor: pointer; font-size: 0.875rem; font-weight: 600; color: var(--link); }
+.attachment-body > .code-block { margin-top: 8px; }
+.attachment-body .code-block pre { max-height: 40rem; overflow: auto; }
+.attachment-document { margin-top: 8px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+.attachment-document > :first-child { margin-top: 0; }
+.attachment-document > :last-child { margin-bottom: 0; }
+.attachment-document p, .attachment-document ul, .attachment-document ol, .attachment-document blockquote, .attachment-document .code-block, .attachment-document .table-wrap { margin: 0 0 1em; }
+.attachment-document img { max-width: 100%; height: auto; }
+.attachment-download { display: inline-block; margin-top: 8px; font-size: 0.875rem; }
+.visual-replay + .attachment-body { margin-top: 10px; }
 .empty { color: var(--muted); font-style: italic; }
 .warnings { margin-top: 32px; padding: 12px 16px; border: 1px solid var(--warn-border); border-radius: 8px; background: var(--warn-bg); }
 .warnings h2 { font-size: 1rem; margin: 0 0 6px; }
@@ -819,7 +1026,7 @@ th { background: var(--surface); }
 .page-footer { margin-top: 32px; font-size: 0.8125rem; color: var(--muted); }
 @media print {
   body { max-width: none; padding: 0; }
-  .contents, .visual-replay { display: none; }
+  .contents, .visual-replay, .attachment-download { display: none; }
   .code-block, .math-display, .prompt, .visual, tr { break-inside: avoid; }
   a { color: inherit; }
 }`;

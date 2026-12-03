@@ -40,6 +40,7 @@ const RUNTIME_FILES = [
   "src/page-math-sources.js",
   "src/html-export.js",
   "src/visual-replay.js",
+  "src/site-content.js",
   "vendor/markdown-it/markdown-it.min.js",
   "vendor/markdown-it/LICENSE",
   "vendor/temml/temml.min.js",

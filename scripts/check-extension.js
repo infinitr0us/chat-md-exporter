@@ -64,6 +64,7 @@ const referencedFiles = [
   "src/page-math-sources.js",
   "src/html-export.js",
   "src/visual-replay.js",
+  "src/site-content.js",
   "vendor/markdown-it/markdown-it.min.js",
   "vendor/temml/temml.min.js",
   "vendor/temml/temml-assets.js",
@@ -114,6 +115,16 @@ const expectedReplayVersion = /const EXPECTED_REPLAY_VERSION = (\d+);/.exec(back
 if (!replayVersion || !expectedReplayVersion || replayVersion[1] !== expectedReplayVersion[1]) {
   throw new Error(
     `REPLAY_VERSION (${replayVersion && replayVersion[1]}) and EXPECTED_REPLAY_VERSION (${expectedReplayVersion && expectedReplayVersion[1]}) must match.`,
+  );
+}
+
+// And for the site data reader.
+const siteContentSource = fs.readFileSync(path.join(root, "src/site-content.js"), "utf8");
+const siteContentVersion = /const SITE_CONTENT_VERSION = (\d+);/.exec(siteContentSource);
+const expectedSiteContentVersion = /const EXPECTED_SITE_CONTENT_VERSION = (\d+);/.exec(backgroundSource);
+if (!siteContentVersion || !expectedSiteContentVersion || siteContentVersion[1] !== expectedSiteContentVersion[1]) {
+  throw new Error(
+    `SITE_CONTENT_VERSION (${siteContentVersion && siteContentVersion[1]}) and EXPECTED_SITE_CONTENT_VERSION (${expectedSiteContentVersion && expectedSiteContentVersion[1]}) must match.`,
   );
 }
 
