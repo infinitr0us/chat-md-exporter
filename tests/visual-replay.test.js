@@ -1,6 +1,6 @@
 // Interactive versions of visuals (step 3b, 2026-12): src/visual-replay.js.
-// Source shapes follow the live probe (updates/2026-12-02-visual-replay/PLAN.md);
-// the data here is made up. Review fixes: updates/2026-12-02-visual-replay/FIXES.md.
+// Source shapes follow what the sites' pages held when probed live in 2026-12;
+// the data here is made up.
 const assert = require("node:assert/strict");
 const test = require("node:test");
 

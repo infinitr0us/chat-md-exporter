@@ -7,6 +7,9 @@ _examples/
 # Local update reports (internal changelogs; not published to the repo)
 updates/
 
+# Maintainer's local workbench: regression baselines made from captures, tools, notes
+/dev/
+
 # Logs
 *.log
 

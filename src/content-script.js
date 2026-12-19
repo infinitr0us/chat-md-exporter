@@ -1,7 +1,7 @@
 (function installChatMarkdownExporterContent() {
-  // Bump CONTENT_VERSION whenever the popup→content-script contract changes
-  // (return value, options shape, etc.) so a stale copy left in a previously
-  // opened ChatGPT/Claude tab is replaced on the next export.
+  // Bump CONTENT_VERSION whenever this file changes (in a build that leaves your
+  // machine), so a stale copy left in a previously opened chat tab is replaced
+  // on the next export. tests/content-script.test.js pins the value.
   const CONTENT_VERSION = 13;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list

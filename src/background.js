@@ -12,8 +12,8 @@
 // onDeterminingFilename for our own blob URLs. The listener is registered only
 // while one of our downloads is pending: a permanently registered listener joins
 // Chrome's filename arbitration for every download in the browser, which
-// conflicts with download managers such as IDM
-// (updates/2026-09-20-idm-download-warning-investigation.md).
+// conflicts with download managers such as IDM (Chrome then showed a filename
+// conflict warning between the two extensions).
 
 const CORE_FILES = ["src/options-defaults.js", "src/exporter-core.js", "src/site-content.js"];
 const CONTENT_FILE = "src/content-script.js";

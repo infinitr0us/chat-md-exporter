@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ['20.x', '22.x']
+        node-version: ['22.x', '24.x']
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -30,7 +30,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Validate extension (manifest, icons, JS syntax)
+      - name: Validate extension (manifest, icons, syntax, versions, vendor/)
         run: npm run check
 
       - name: Run tests

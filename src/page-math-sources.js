@@ -1,5 +1,6 @@
 // Runs in the page's own JavaScript context (chrome.scripting world "MAIN") right
-// before an export; everything else of the extension runs in the isolated world.
+// before an export; the rest of the extension runs in the isolated world, apart
+// from the Gemini Canvas code reader in src/background.js.
 //
 // Kimi renders KaTeX as HTML only, so the TeX source of a formula is not in the
 // DOM and the export would fall back to flattened text ("x∈Rd"). Its Vue

@@ -2,7 +2,7 @@
   "name": "chat-md-exporter-v2",
   "version": "0.12.0",
   "private": true,
-  "description": "No-build Chrome extension for exporting ChatGPT, Claude, Kimi, DeepSeek, and Gemini conversations to Markdown with virtualization-safe extraction, nested headings, attachments, and CJK filenames.",
+  "description": "No-build Chrome extension that exports ChatGPT, Claude, Kimi, DeepSeek and Gemini conversations to Markdown or a single self-contained HTML page.",
   "scripts": {
     "test": "node --test tests/*.test.js",
     "check": "node scripts/check-extension.js && node scripts/vendor-libs.js --check",
