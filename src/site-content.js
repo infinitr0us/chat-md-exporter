@@ -2,7 +2,8 @@
 // data, which src/content-script.js fetches read-only with the page's sign-in:
 //
 // - ChatGPT: the files a reply made in its sandbox ("sandbox:/mnt/data/x.csv"
-//   links, shown as file cards) and the places of its map widgets.
+//   links, shown as file cards), the places of its map widgets, and the
+//   addresses of the sources a reply cites.
 // - Claude: the files and artifacts a reply made, as the conversation wrote
 //   them. A file comes from its Write/Edit calls (also create_file and
 //   str_replace), a web page artifact from the file its publish_files call
@@ -23,7 +24,7 @@
   "use strict";
 
   // Bump with any change; the worker re-injects a stale copy (src/background.js).
-  const SITE_CONTENT_VERSION = 3;
+  const SITE_CONTENT_VERSION = 4;
 
   // ---------------------------------------------------------------- shared
 
@@ -303,6 +304,57 @@
       }
     }
     return maps;
+  }
+
+  // The sources a reply cites in ChatGPT's component layout (live 2026-12),
+  // one entry per citation, in reply order. The page shows each as a chip with
+  // the first source's name and a count of the others, but no address. The text
+  // says where: <Cite ref="turn1search2"/> or <Cite refs={["turn1search2",
+  // "turn1search4"]}/>. The message's component results hold the sources, once
+  // for citations that name the same ones. Code is not left out: a tag counts
+  // only when it names the sources of such a result, which an example does not.
+  const CITE_TAG = /<Cite\s((?:[^<>"']|"[^"\n]*"|'[^'\n]*')*)>/g;
+
+  // A source lists its references as { turn_index: 1, ref_type: "search",
+  // ref_index: 2 } for "turn1search2".
+  function citedRef(ref) {
+    return ref && typeof ref === "object" ? `turn${ref.turn_index}${ref.ref_type}${ref.ref_index}` : ref;
+  }
+
+  function chatGptCitations(data) {
+    const citations = [];
+    for (const message of chatGptBranch(data)) {
+      if (!message.author || message.author.role !== "assistant" || typeof message.id !== "string") continue;
+      const layout = message.metadata && message.metadata.model_dil_v2;
+      const genui = layout && layout.appData && layout.appData.opGenui;
+      const results = genui && genui.componentResults;
+      if (!results || typeof results !== "object") continue;
+      const entries = Object.values(results)
+        .filter((result) => result && result.componentName === "Cite" && result.state && Array.isArray(result.state.items))
+        .map((result) => result.state.items.filter((item) => item && typeof item === "object"))
+        .filter((items) => items.length > 0)
+        .map((items) => ({ items, refs: items.map((item) => new Set([item.ref_id, ...(Array.isArray(item.refs) ? item.refs : []).map(citedRef)])) }));
+      for (const [, attributes] of chatGptText(message).matchAll(CITE_TAG)) {
+        const named = /(?:^|\s)refs?\s*=\s*(\{[^{}]*\}|"[^"]*"|'[^']*')/.exec(attributes);
+        const refs = named ? [...named[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((match) => match[1] || match[2]) : [];
+        // The entry whose sources are the ones named: each of them, and no
+        // other. (Two references to one page may share a source.) The same
+        // sources in another order are another entry: the first one counts.
+        const matching = refs.length === 0 ? [] : entries.filter((candidate) =>
+          candidate.refs.every((own) => refs.some((ref) => own.has(ref))) &&
+          refs.every((ref) => candidate.refs.some((own) => own.has(ref))));
+        const entry = matching.find((candidate) => candidate.refs[0].has(refs[0])) || (matching.length === 1 ? matching[0] : null);
+        if (!entry) continue;
+        const [first] = entry.items;
+        citations.push({
+          messageId: message.id,
+          name: String(first.source_label || first.source_name || ""),
+          more: entry.items.length - 1,
+          url: typeof first.url === "string" && /^https?:\/\//i.test(first.url) ? first.url : "",
+        });
+      }
+    }
+    return citations;
   }
 
   // ---------------------------------------------------------------- Claude
@@ -1801,6 +1853,7 @@
     __version: SITE_CONTENT_VERSION,
     chatGptSandboxFiles,
     chatGptMaps,
+    chatGptCitations,
     claudeVersions,
     fileLanguage,
     isTextFile,

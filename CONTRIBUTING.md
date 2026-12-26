@@ -57,7 +57,8 @@ switched to over time) with invented conversations.
 - **Injected into the chat tab** (the extension's isolated world), in three groups:
   1. Once per tab: `src/options-defaults.js`, `src/exporter-core.js` (site detection, the
      scrolling collector, page to Markdown, one adapter per site in `SITE_ADAPTERS`), and
-     `src/site-content.js` (artifacts, files and map places from the sites' conversation data).
+     `src/site-content.js` (artifacts, files, map places and
+     cited addresses from the sites' conversation data).
   2. Only for an HTML export, once per tab: `vendor/markdown-it/`, `vendor/temml/`,
      `src/html-export.js` (writes the HTML page) and `src/visual-replay.js` (interactive versions
      of visuals, documents, offline libraries).

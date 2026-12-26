@@ -592,6 +592,33 @@ test("Finding 4: plain ChatGPT page without content cards makes no supplement fe
   ]);
 });
 
+test("a source chip without an address makes the export read the conversation and link it", async (t) => {
+  const data = chatGptConversationData("m1", "Launch in May. <Cite refs={[\"a1\",\"a2\"]}/>");
+  const item = (ref, name) => ({ ref_id: ref, refs: [ref], source_label: name, url: `https://${ref}.example/faq` });
+  data.mapping.m1.message.metadata = { model_dil_v2: { appData: { opGenui: { componentResults: {
+    r1: { componentName: "Cite", status: "resolved", state: { items: [item("a1", "Orbit Hall"), item("a2", "Orbit Cafe")] } },
+  } } } } };
+  const env = loadEnv(t, {
+    html: `<title>Test</title><main><article data-message-author-role="assistant" data-message-id="m1"><div class="markdown"><div>Launch in May. ` +
+      `<span aria-label="Orbit Hall +1" data-d-component="popover-trigger" role="button"><span data-d-component="badge"><span data-d-component="favicon"><img src="https://icons.example/x"></span>` +
+      `<span>Orbit Hall</span><span>+1</span></span></span></div></div></article></main>`,
+    fetchImpl: async (address) => {
+      if (address === "/api/auth/session") {
+        return { ok: true, status: 200, headers: makeHeaders(), json: async () => ({ accessToken: "tok" }) };
+      }
+      if (address === `/backend-api/conversation/${ID_A}`) {
+        return { ok: true, status: 200, headers: makeHeaders(), json: async () => data };
+      }
+      return { ok: false, status: 404, headers: makeHeaders() };
+    },
+  });
+  const result = await env.run({ format: "markdown" });
+  assert.deepEqual(env.fetches.map((entry) => entry.address), ["/api/auth/session", `/backend-api/conversation/${ID_A}`]);
+  assert.deepEqual(JSON.parse(JSON.stringify(env.getSupplements().chatgptCitations)),
+    [{ messageId: "m1", name: "Orbit Hall", more: 1, url: "https://a1.example/faq" }]);
+  assert.match(JSON.stringify(result), /Launch in May\. \[Orbit Hall\]\(https:\/\/a1\.example\/faq\)/);
+});
+
 // ------------------------------------------------------------ Finding 5
 
 test("Finding 5(a): blob images past MAX_IMAGES are counted in the missing blob image warning", async (t) => {

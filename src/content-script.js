@@ -2,7 +2,7 @@
   // Bump CONTENT_VERSION whenever this file changes (in a build that leaves your
   // machine), so a stale copy left in a previously opened chat tab is replaced
   // on the next export. tests/content-script.test.js pins the value.
-  const CONTENT_VERSION = 13;
+  const CONTENT_VERSION = 14;
   // How long the top of the history must stay unchanged before scanning down.
   // Gemini renders only the latest turns and prepends older ones once the list
   // reaches the top; the others load everything up front but get a short grace
@@ -645,7 +645,8 @@
   // What the cards stand for, from the site's conversation data (read-only,
   // with the page's sign-in; src/site-content.js reads it): Claude's
   // artifacts and files as the conversation wrote them, ChatGPT's generated
-  // files (downloaded the way its file cards do) and its map widgets' places.
+  // files (downloaded the way its file cards do), its map widgets' places and
+  // the addresses of the sources it cites.
   // Null when the page shows nothing that needs it; { unavailable: true } when
   // the data could not be read, so the export can say so.
   async function gatherSupplements({ core, siteId, format, snapshots, sameConversation, conversationId }) {
@@ -684,7 +685,7 @@
       if (!sameConversation()) return { unavailable: true };
       const data = session ? await readChatGptConversation(deadline, session, conversationId, sameConversation) : null;
       if (!data || !sameConversation()) return { unavailable: true };
-      const result = { chatgptMaps: siteContent.chatGptMaps(data), chatgptFiles: [] };
+      const result = { chatgptMaps: siteContent.chatGptMaps(data), chatgptCitations: siteContent.chatGptCitations(data), chatgptFiles: [] };
       let budget = FILE_BUDGET_CHARS;
       for (const file of siteContent.chatGptSandboxFiles(data).slice(0, MAX_FILES)) {
         if (!sameConversation()) return { unavailable: true };

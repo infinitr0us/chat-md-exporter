@@ -159,9 +159,10 @@ During an export it may read more from the site you are on, with your sign-in, r
 only for the open conversation:
 
 - When the page shows cards (Claude's artifacts and files, ChatGPT's generated files and map
-  widgets), it reads the conversation's data from the site, after the account lookup the site's
-  own page makes for it (Claude's organization, ChatGPT's session token), and downloads
-  ChatGPT's generated files the way their cards do. This happens for both formats.
+  widgets) or cited sources without their addresses (ChatGPT), it reads the conversation's data
+  from the site, after the account lookup the site's own page makes for it (Claude's
+  organization, ChatGPT's session token), and downloads ChatGPT's generated files the way their
+  cards do. This happens for both formats.
 - For an HTML export, it fetches the conversation's images: from the site with your sign-in, or
   from their own address without cookies.
 - For interactive versions, it reads Claude's and ChatGPT's conversation data, and Gemini's

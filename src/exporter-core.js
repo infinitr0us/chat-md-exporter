@@ -164,7 +164,7 @@
   const VISUAL_EDGE = "\u0003";
   // Start of a generated link; see finalizeLinkMarks.
   const LINK_MARK = "\u0007";
-  const CORE_VERSION = 18;
+  const CORE_VERSION = 19;
   // Prefix of the per-equation warning emitted by readMath; extractConversation
   // aggregates consecutive duplicates into a single counted notice.
   const SOURCE_LESS_MATH_WARNING = "Math was rendered without an embedded TeX source";
@@ -270,6 +270,15 @@
       warnings.push(one
         ? `1 artifact or file is exported as its name only (with its link where it has one): ${reason}.`
         : `${count} artifacts or files are exported as their names only (with their links where they have one): ${reason}.`);
+    }
+    if (supplements && renderStats.citationsUnlinked > 0) {
+      const count = renderStats.citationsUnlinked;
+      const reason = supplements.unavailable
+        ? `the export could not read the conversation's data from ${site.label}`
+        : "the page and the conversation's data do not say for certain which address belongs to which";
+      warnings.push(count === 1
+        ? `1 cited source is exported as its name only, without its link: ${reason}.`
+        : `${count} cited sources are exported as their names only, without their links: ${reason}.`);
     }
     if (renderStats.contentTooLarge > 0) {
       const count = renderStats.contentTooLarge;
@@ -1210,6 +1219,12 @@
     if (matchesSelector(node, CHATGPT_CITATION_SELECTOR)) {
       return renderCitationChip(node);
     }
+    if (isChatGptSourceChip(node)) {
+      return renderChatGptSourceChip(node, state);
+    }
+    if (isChatGptCheckRow(node)) {
+      return renderChatGptCheckRow(node, state);
+    }
     const fileCard = state.siteId === "chatgpt" ? chatGptFileCardName(node) : "";
     if (fileCard) {
       // A prompt shown verbatim (HTML export) takes the name as it is; elsewhere
@@ -1436,10 +1451,107 @@
     return other.length <= 24 && other.split(/\s+/).filter(Boolean).length <= 2 ? name : "";
   }
 
+  // ChatGPT's component layout (data-d-component, live 2026-12), which some
+  // browsers get in place of the classic one: a cited source is a badge that
+  // opens a popover, with its favicon, its name and a "+N" count, but without
+  // an address anywhere in the page.
+  function isChatGptSourceChip(node) {
+    return matchesSelector(node, "[data-d-component='popover-trigger']") &&
+      Boolean(queryOne(node, "[data-d-component='badge'] [data-d-component='favicon']")) &&
+      !queryOne(node, "a[href]");
+  }
+
+  // The name with the link to the first source, as for the classic chip. The
+  // address comes from the conversation's data (src/site-content.js).
+  function renderChatGptSourceChip(node, state) {
+    const { name } = citationChipLabel(node);
+    const citation = chatGptCitationOf(node, state);
+    if (!citation) {
+      state.renderStats.citationsUnlinked = (state.renderStats.citationsUnlinked || 0) + 1;
+    }
+    return citationLink(name, citation ? citation.url : "");
+  }
+
+  // The data's citation for a chip, or null when that is not certain. Chips and
+  // citations are matched within one message by what a chip shows (name and
+  // count): the only address of that name and count, else the one in the same
+  // place among them, provided the page shows as many as the data has. More
+  // chips than citations means that one of them is unknown, and which one is
+  // not certain.
+  function chatGptCitationOf(node, state) {
+    const all = state.supplements && Array.isArray(state.supplements.chatgptCitations) ? state.supplements.chatgptCitations : [];
+    if (all.length === 0) return null;
+    const messageId = visualMessageId(node);
+    let container = node;
+    while (container.parentElement && !(messageId && ownMessageId(container) === messageId)) {
+      container = container.parentElement;
+    }
+    const cache = state.supplementUsage;
+    let matched = cache && cache.get(container);
+    if (!matched) {
+      const key = (name, more) => JSON.stringify([cleanInline(name), more]);
+      const chips = groupBy(
+        queryAll(container, "[data-d-component='popover-trigger']").filter(isChatGptSourceChip),
+        (chip) => {
+          const label = citationChipLabel(chip);
+          return key(label.name, label.more);
+        },
+      );
+      const citations = groupBy(
+        all.filter((citation) => !messageId || citation.messageId === messageId),
+        (citation) => key(citation.name, citation.more),
+      );
+      matched = new Map();
+      for (const [label, group] of chips) {
+        const known = citations.get(label) || [];
+        const same = known.length >= group.length && known.every((citation) => citation.url === known[0].url);
+        if (same || known.length === group.length) {
+          group.forEach((chip, index) => matched.set(chip, same ? known[0] : known[index]));
+        }
+      }
+      if (cache) cache.set(container, matched);
+    }
+    return matched.get(node) || null;
+  }
+
+  function groupBy(items, keyOf) {
+    const groups = new Map();
+    for (const item of items) {
+      const key = keyOf(item);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    return groups;
+  }
+
+  // A checklist row in ChatGPT's component layout: a checkbox button and its
+  // label, which would otherwise export as a plain paragraph.
+  function isChatGptCheckRow(node) {
+    if (!node || node.nodeType !== ELEMENT_NODE) return false;
+    const children = directChildren(node);
+    return children.some((child) => matchesSelector(child, "[role='checkbox'][data-d-component='checkbox']")) &&
+      children.some((child) => child.localName === "label");
+  }
+
+  function renderChatGptCheckRow(node, state) {
+    const box = directChildren(node).find((child) => matchesSelector(child, "[role='checkbox']"));
+    const text = cleanInline(renderChildren(node, state).replace(/\u0002?\n+/g, " "));
+    if (!text) return "";
+    const item = `${attr(box, "aria-checked") === "true" ? "[x]" : "[ ]"} ${text}`;
+    if (state.inTable) return item;
+    return `- ${item}\n${isChatGptCheckRow(node.nextElementSibling) ? "" : "\n"}`;
+  }
+
   // A source chip: favicon, source name, and a hidden "+N" count of further
   // sources. Only the name and the link are content.
   function renderCitationChip(node) {
+    return citationLink(citationChipLabel(node).name, resolveUrl(node, "href"));
+  }
+
+  // The name a source chip shows, and its count of further sources.
+  function citationChipLabel(node) {
     const label = node.cloneNode(true);
+    let more = 0;
     for (const decoration of queryAll(label, "img, svg, [aria-hidden='true']")) {
       decoration.remove();
     }
@@ -1448,11 +1560,14 @@
     // a name that ends in "+digits" itself ("C++20") keeps them.
     for (const count of queryAll(label, "*")) {
       if (count.children.length === 0 && /^\+\d+$/.test(cleanInline(count.textContent || ""))) {
+        more = Number(cleanInline(count.textContent || "").slice(1));
         count.remove();
       }
     }
-    const name = cleanInline(label.textContent || "");
-    const href = resolveUrl(node, "href");
+    return { name: cleanInline(label.textContent || ""), more };
+  }
+
+  function citationLink(name, href) {
     if (!href || /^javascript:/i.test(href)) {
       return name ? escapeMarkdownText(name, () => false) : "";
     }
@@ -1680,6 +1795,7 @@
     }
     if (siteId === "chatgpt") {
       if (find(CHATGPT_MAP_SELECTOR).length > 0) return true;
+      if (find("[data-d-component='popover-trigger']").some(isChatGptSourceChip)) return true;
       // A file the user uploaded is shown as a card too; only a reply's are generated.
       return find("button[aria-label]").some((button) => button.parentElement && !inChatGptUserTurn(button) &&
         Boolean(chatGptFileCardName(button.parentElement)));
@@ -2136,12 +2252,16 @@
 
   function visualMessageId(node) {
     for (let current = node; current && current.nodeType === ELEMENT_NODE; current = current.parentElement) {
-      const id = attr(current, "data-chatgpt-selection-message-id") || attr(current, "data-message-id");
+      const id = ownMessageId(current);
       if (id) {
         return id;
       }
     }
     return "";
+  }
+
+  function ownMessageId(node) {
+    return attr(node, "data-chatgpt-selection-message-id") || attr(node, "data-message-id");
   }
 
   function renderVisual(visual, state, node) {
@@ -2494,7 +2614,12 @@
 
   function renderHeading(node, state, level) {
     // An ATX heading is a single line.
-    const text = cleanInline(renderChildren(node, state).replace(/\u0002?\n+/g, " "));
+    // ChatGPT's component layout draws every title in a <strong> of its own;
+    // the reply's text has no bold there.
+    const content = Array.from(node.childNodes || []).filter((child) =>
+      child.nodeType === ELEMENT_NODE || (child.nodeType === TEXT_NODE && cleanInline(child.nodeValue || "")));
+    const styled = attr(node, "data-d-component") === "title" && content.length === 1 && content[0].localName === "strong";
+    const text = cleanInline(renderChildren(styled ? content[0] : node, state).replace(/\u0002?\n+/g, " "));
     return text ? `${"#".repeat(level)} ${text}\n\n` : "";
   }
 
